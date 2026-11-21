@@ -13,21 +13,33 @@
  *   gcc -O2 -Wall -o cloud-chat ollama_gui.c \
  *       $(pkg-config --cflags --libs gtk4 json-glib-1.0 libcurl)
  *
- * Requires GTK 4.10 or newer (GtkAlertDialog) and libcurl 7.32 or
- * newer (CURLOPT_XFERINFOFUNCTION).
+ * Requires GTK 4.10 or newer (GtkAlertDialog) and libcurl 7.66 or
+ * newer (curl_multi_poll).
  *
  * The canonical conversation format is Ollama's (role/content/images);
  * it is translated on the wire for each vendor. Streaming runs on a
  * worker thread; no GTK call is ever made off the main thread.
  * Attachments: images go out as base64 image parts (PNG/JPEG/GIF/WebP
  * as-is, other formats re-encoded to PNG); UTF-8 text files are inlined
- * into the user turn as <file name="...">...</file>. "Save chat" writes
- * Markdown, or the canonical JSON history when the name ends in .json.
- * "Save code" writes the fenced code blocks of the latest reply that
- * has any: one block via a save dialog, several into a chosen folder.
+ * into the user turn as <file name="...">...</file>.
+ * Saving: "Save chat…" first asks for the chat's name and format
+ * (Markdown, or the canonical JSON history); the name becomes the file
+ * name, the title inside the file and the window title. "Save code…"
+ * lists the fenced code blocks of the latest reply that has any, each
+ * with an editable file name and a tick box; one block then goes through
+ * a save dialog, several into a chosen folder. Both remember the folder
+ * last used (config).
  * Transcript: both your turns and the replies are full-width bubbles
  * (yours tinted blue, with a "You" caption); a reply's thinking sits
  * behind a collapsed "+ Thinking" toggle.
+ * Responsiveness: the reply bubble is created the moment Send is pressed
+ * and shows a running "waiting for the model…" time until the first
+ * delta; nothing slow runs on the main loop in the send path (the
+ * request JSON is built on the worker thread, the config write is
+ * debounced). The chat connection is kept alive between turns, Stop is
+ * noticed within 50 ms, and the status line reports time to first token
+ * and tokens per second. Ollama requests carry keep_alive ("Keep
+ * loaded", default 30m) so the model is not unloaded between turns.
  * Parameters: each sampling parameter has an on/off switch; thinking and
  * effort can be left at the model default (omitted from the request).
  * Output length: "Max tokens" is off by default, so OpenAI, Gemini and
@@ -44,6 +56,19 @@
  * parameter is remembered as unsupported for that provider/model (saved
  * in the config, shown under Parameters, resettable) and the turn is
  * resent without it.
+ * Web search: the "Web search" tick box gives the model live web access
+ * through each vendor's own mechanism. Gemini gets the google_search
+ * tool, Anthropic the web_search server tool, OpenAI web_search_options
+ * (which /chat/completions only accepts on its search models, so the
+ * box reports when the typed model cannot use it) — for those three the
+ * vendor runs the search inside the one request. Ollama has no
+ * server-side search: the model is given web_search / web_fetch tool
+ * declarations, and this client executes the calls itself against
+ * ollama.com (Bearer: the key in the provider pad, which for Ollama is
+ * an ollama.com key used for nothing else), feeds the results back as
+ * tool turns and resends, up to 4 rounds per turn. "Check" probes what
+ * is actually available for the current provider and model; a tool the
+ * API refuses is learned like any other parameter and dropped.
  * Config: ~/.config/ollama-gui/config.ini (chmod 600). API keys are
  * stored there in plain text ONLY if "Remember keys" is checked. The
  * last model name is remembered per provider.
@@ -66,13 +91,42 @@
 /* bytes of a streamed body kept for HTTP error reports */
 #define ERR_BODY_CAP (64 * 1024)
 
+/* how often (ms) a running request looks at the Stop flag while the
+ * server is silent */
+#define STOP_POLL_MS 50
+
 /* edge zone (px) and max speed (px/tick) for drag-select auto-scroll */
 #define AUTO_SCROLL_EDGE  48.0
 #define AUTO_SCROLL_SPEED 28.0
 
+#define APP_TITLE "ollama-gui — Ollama · OpenAI · Anthropic · Gemini"
+
 /* auto-continue after the output-token limit, and auto-adapt resends */
 #define MAX_CONTINUES      8u
 #define MAX_ADAPT_RETRIES  6u
+
+/* ---- web search ---------------------------------------------------- */
+
+/* Ollama runs no tools itself: the model asks, this client searches and
+ * answers, and the turn is resent. One turn may do that this often. */
+#define MAX_TOOL_ROUNDS    4u
+
+/* Ollama's own search service (an ollama.com account, free tier) */
+#define OLLAMA_SEARCH_URL  "https://ollama.com/api/web_search"
+#define OLLAMA_FETCH_URL   "https://ollama.com/api/web_fetch"
+#define OLLAMA_SEARCH_MAX  5          /* results per query: max 10       */
+#define TOOL_RESULT_CAP    8000       /* chars of a tool result kept     */
+#define SEARCH_HTTP_TIMEOUT 45L
+
+/* Anthropic's server tool. 20250305 is the version every surface takes
+ * (first party, Bedrock, Vertex, Foundry); the later ones only add
+ * dynamic filtering and response-inclusion controls, unused here. */
+#define ANTHROPIC_SEARCH_TOOL     "web_search_20250305"
+#define ANTHROPIC_SEARCH_MAX_USES 5
+
+/* Ollama's context default silently truncates search results, which run
+ * to thousands of tokens, so a floor is set when searching is on. */
+#define OLLAMA_SEARCH_NUM_CTX 32768
 
 /* Anthropic: max_tokens is mandatory; these are used when "Max tokens"
  * is switched off. Non-streaming requests above 21333 are refused. */
@@ -124,27 +178,72 @@ static const ProvInfo *prov_get(ProvId id)
 /*  canonical history entry                                           */
 /* ================================================================== */
 
+/* Entries are reference counted and never edited once they are in the
+ * history: a request shares them with the worker thread that serialises
+ * it, so a change always replaces the entry (see sync_system() and
+ * history_absorb_reply()). */
 typedef struct {
-    char     *role;      /* "system" | "user" | "assistant" */
+    gint      refs;      /* g_atomic */
+    char     *role;      /* "system" | "user" | "assistant" | "tool" */
     char     *text;
     GPtrArray *images;   /* char* base64, may be NULL */
+    /* web search on Ollama, where the client runs the tools: an
+     * assistant turn may carry the calls it asked for, and the tool
+     * turns that answer them carry the tool's name. Both are NULL for
+     * every ordinary turn, and only Ollama is sent them. */
+    char     *tool_calls;   /* serialised JSON array, or NULL */
+    char     *tool_name;    /* role "tool": which tool answered */
 } Msg;
 
 static Msg *msg_new(const char *role, const char *text)
 {
     Msg *m = g_new0(Msg, 1);
 
+    m->refs = 1;
     m->role = g_strdup(role ? role : "user");
     m->text = g_strdup(text ? text : "");
     return m;
 }
 
-static void msg_free(gpointer p)
+/* the model's request for tools, kept so it can be replayed */
+static Msg *msg_new_tool_request(const char *text, const char *calls_json)
+{
+    Msg *m = msg_new("assistant", text);
+
+    m->tool_calls = g_strdup(calls_json);
+    return m;
+}
+
+/* one tool's answer, as the model is shown it */
+static Msg *msg_new_tool_result(const char *tool, const char *text)
+{
+    Msg *m = msg_new("tool", text);
+
+    m->tool_name = g_strdup(tool ? tool : "tool");
+    return m;
+}
+
+static gboolean msg_is_tool(const Msg *m)
+{
+    return m && (!g_strcmp0(m->role, "tool") || m->tool_calls != NULL);
+}
+
+static Msg *msg_ref(Msg *m)
+{
+    g_atomic_int_inc(&m->refs);
+    return m;
+}
+
+static void msg_unref(gpointer p)
 {
     Msg *m = p;
 
+    if (!m || !g_atomic_int_dec_and_test(&m->refs))
+        return;
     g_free(m->role);
     g_free(m->text);
+    g_free(m->tool_calls);
+    g_free(m->tool_name);
     if (m->images)
         g_ptr_array_unref(m->images);
     g_free(m);
@@ -267,7 +366,25 @@ static char *strip_host(const char *host, const char *dflt)
 /*  per-provider message builders                                     */
 /* ================================================================== */
 
-/* OpenAI understands "system" natively — pass history through. */
+/* a stored JSON fragment (Ollama tool calls) back into a node */
+static JsonNode *parse_json_node(const char *json)
+{
+    JsonParser *p = json_parser_new();
+    JsonNode *out = NULL;
+
+    if (json && *json && json_parser_load_from_data(p, json, -1, NULL)) {
+        JsonNode *rn = json_parser_get_root(p);
+
+        if (rn)
+            out = json_node_copy(rn);
+    }
+    g_object_unref(p);
+    return out;
+}
+
+/* OpenAI understands "system" natively — pass history through. The tool
+ * turns of an Ollama search are left out: they are Ollama's own shape,
+ * and the reply they produced is in the history on its own. */
 static JsonArray *openai_messages(GPtrArray *hist)
 {
     JsonArray *out = json_array_new();
@@ -277,8 +394,11 @@ static JsonArray *openai_messages(GPtrArray *hist)
         return out;
     for (i = 0; i < hist->len; i++) {
         Msg *m = g_ptr_array_index(hist, i);
-        JsonObject *msg = json_object_new();
+        JsonObject *msg;
 
+        if (msg_is_tool(m))
+            continue;
+        msg = json_object_new();
         json_object_set_string_member(msg, "role", m->role ? m->role : "user");
         if (m->images && m->images->len > 0) {
             JsonArray *parts = json_array_new();
@@ -343,7 +463,7 @@ static JsonArray *anthropic_messages(GPtrArray *hist, GString *system)
         Msg *m = g_ptr_array_index(hist, i);
         const char *role;
 
-        if (!m->role)
+        if (!m->role || msg_is_tool(m))
             continue;
         if (!strcmp(m->role, "system")) {
             if (m->text && *m->text) {
@@ -428,7 +548,7 @@ static JsonArray *gemini_contents(GPtrArray *hist, GString *system)
         JsonObject *msg;
         JsonArray *parts;
 
-        if (!m->role)
+        if (!m->role || msg_is_tool(m))
             continue;
         if (!strcmp(m->role, "system")) {
             if (m->text && *m->text) {
@@ -466,8 +586,11 @@ static JsonArray *gemini_contents(GPtrArray *hist, GString *system)
     return out;
 }
 
-/* Ollama: verbatim copy of the canonical history */
-static JsonArray *ollama_messages(GPtrArray *hist)
+/* Ollama: verbatim copy of the canonical history. Tool turns are only
+ * replayed while the tools are declared — an answered call is fine, a
+ * call with no declaration behind it is not, so when searching is off
+ * (or has been refused for this model) the whole exchange is left out. */
+static JsonArray *ollama_messages(GPtrArray *hist, gboolean keep_tools)
 {
     JsonArray *out = json_array_new();
     guint i, k;
@@ -476,10 +599,21 @@ static JsonArray *ollama_messages(GPtrArray *hist)
         return out;
     for (i = 0; i < hist->len; i++) {
         Msg *m = g_ptr_array_index(hist, i);
-        JsonObject *nm = json_object_new();
+        JsonObject *nm;
 
+        if (!keep_tools && msg_is_tool(m))
+            continue;
+        nm = json_object_new();
         json_object_set_string_member(nm, "role", m->role ? m->role : "user");
         json_object_set_string_member(nm, "content", m->text ? m->text : "");
+        if (m->tool_calls) {
+            JsonNode *calls = parse_json_node(m->tool_calls);
+
+            if (calls)
+                json_object_set_member(nm, "tool_calls", calls);
+        }
+        if (m->tool_name)
+            json_object_set_string_member(nm, "tool_name", m->tool_name);
         if (m->images && m->images->len) {
             JsonArray *imgs = json_array_new();
 
@@ -549,6 +683,7 @@ enum {
     P_LEGACY    = 1u << 7,   /* Anthropic: budget_tokens, not adaptive  */
     P_MCT       = 1u << 8,   /* OpenAI: max_completion_tokens           */
     P_NODISPLAY = 1u << 9,   /* Anthropic: no thinking.display          */
+    P_WEBSRCH   = 1u << 10,  /* web search refused: send no search tool */
     S_ADAPTIVE  = 1u << 16,  /* sent-only markers for the classifier    */
     S_DISABLED  = 1u << 17
 };
@@ -567,8 +702,10 @@ typedef struct {
     int         max_cap;    /* model's output limit, 0 = unknown */
     gint64      seed;
     int         think;      /* THINK_*                         */
-    const char *effort;     /* NULL = model default (omitted)  */
+    const char *effort;     /* NULL = model default (omitted); static */
     guint       quirks;     /* P_* bits never to send/how to send */
+    gboolean    web_search; /* already checked against web_search_state */
+    char        keep_alive[24];   /* Ollama: "30m", "-1", "" = server default */
 } GenParams;
 
 /* o1/o3/o4… and gpt-5 refuse "max_tokens" and custom sampling */
@@ -576,6 +713,78 @@ static gboolean openai_reasoner(const char *m)
 {
     return m && ((m[0] == 'o' && g_ascii_isdigit(m[1])) ||
                  g_str_has_prefix(m, "gpt-5"));
+}
+
+/* ---- web search: what each provider can actually do ---------------- */
+
+/* /chat/completions accepts web_search_options only on OpenAI's search
+ * models (gpt-5-search-api and the retired *-search-preview pair); a
+ * regular model answers HTTP 400 "Unknown parameter". The Responses API
+ * has the general web_search tool, which this client does not speak. */
+static gboolean openai_search_model(const char *m)
+{
+    return m && strstr(m, "search") != NULL;
+}
+
+typedef enum {
+    WEB_OK = 0,        /* the request can carry a search tool          */
+    WEB_NEEDS_KEY,     /* Ollama: no ollama.com key for the search API */
+    WEB_MODEL,         /* this model has no way to search             */
+    WEB_LEARNED        /* the API refused the tool for this model      */
+} WebState;
+
+static WebState web_search_state(ProvId id, const char *model,
+                                 const char *key, guint quirks)
+{
+    if (quirks & P_WEBSRCH)
+        return WEB_LEARNED;
+    switch (id) {
+    case PROV_OPENAI:
+        return openai_search_model(model) ? WEB_OK : WEB_MODEL;
+    case PROV_OLLAMA:
+        /* the tools are useless without a key to run them with */
+        return (key && *key) ? WEB_OK : WEB_NEEDS_KEY;
+    default:
+        return WEB_OK;
+    }
+}
+
+/* one function declaration for Ollama, which takes a single string */
+static JsonObject *tool_decl(const char *name, const char *desc,
+                             const char *arg, const char *arg_desc)
+{
+    JsonObject *t = json_object_new(), *fn = json_object_new();
+    JsonObject *params = json_object_new(), *props = json_object_new();
+    JsonObject *a = json_object_new();
+    JsonArray *req = json_array_new();
+
+    json_object_set_string_member(a, "type", "string");
+    json_object_set_string_member(a, "description", arg_desc);
+    json_object_set_object_member(props, arg, a);
+    json_object_set_string_member(params, "type", "object");
+    json_object_set_object_member(params, "properties", props);
+    json_array_add_string_element(req, arg);
+    json_object_set_array_member(params, "required", req);
+    json_object_set_string_member(fn, "name", name);
+    json_object_set_string_member(fn, "description", desc);
+    json_object_set_object_member(fn, "parameters", params);
+    json_object_set_string_member(t, "type", "function");
+    json_object_set_object_member(t, "function", fn);
+    return t;
+}
+
+static JsonArray *ollama_search_tools(void)
+{
+    JsonArray *tools = json_array_new();
+
+    json_array_add_object_element(tools, tool_decl("web_search",
+        "Search the web for current information. Returns a title, a URL "
+        "and an extract for each result.",
+        "query", "What to search for. A few precise words work best."));
+    json_array_add_object_element(tools, tool_decl("web_fetch",
+        "Fetch the text of one web page by its URL.",
+        "url", "The absolute URL of the page to read."));
+    return tools;
 }
 
 /* known restrictions, so the first request already goes through;
@@ -637,6 +846,11 @@ static guint classify_rejection(ProvId id, const char *msg, guint sent,
         add |= P_SEED;
     if ((sent & P_EFFORT) && strstr(m, "effort"))
         add |= P_EFFORT;
+    if ((sent & P_WEBSRCH) &&
+        (strstr(m, "web_search") || strstr(m, "web search") ||
+         strstr(m, "google_search") || strstr(m, "websearch") ||
+         strstr(m, "search tool") || strstr(m, "tools")))
+        add |= P_WEBSRCH;
     if ((sent & P_MAXTOK) && id != PROV_ANTHROPIC) {    /* required there */
         if (id == PROV_OPENAI && !(quirks & P_MCT) &&
             strstr(m, "max_completion_tokens"))
@@ -726,6 +940,7 @@ static ProvRequest *prov_build_request(ProvId id, const char *host,
     const gboolean max_on  = gp->use_maxtok && !(q & P_MAXTOK) && maxreq > 0;
     const gboolean seed_on = gp->use_seed && !(q & P_SEED) && gp->seed >= 0;
     const char *effort = (q & P_EFFORT) ? NULL : gp->effort;
+    const gboolean web_on = gp->web_search && !(q & P_WEBSRCH);
     const int think = (q & P_THINK) ? THINK_DEFAULT
                     : (gp->think == THINK_OFF && (q & P_NO_OFF)) ? THINK_DEFAULT
                     : gp->think;
@@ -767,6 +982,14 @@ static ProvRequest *prov_build_request(ProvId id, const char *host,
                 (!strcmp(effort, "xhigh") || !strcmp(effort, "max"))
                     ? "high" : effort);
             sent |= P_EFFORT;
+        }
+        /* Only the search models take this; gen_params() has already
+         * checked the name, so reaching here means it is one. They
+         * always search, so there is no "if needed" to configure. */
+        if (web_on) {
+            json_object_set_object_member(root, "web_search_options",
+                                          json_object_new());
+            sent |= P_WEBSRCH;
         }
         if (stream && strstr(base, "openai.com")) {
             JsonObject *so = json_object_new();
@@ -843,6 +1066,21 @@ static ProvRequest *prov_build_request(ProvId id, const char *host,
             json_object_set_object_member(root, "output_config", oc);
             sent |= P_EFFORT;
         }
+        /* server tool: Anthropic runs the searches inside this one
+         * request and cites them. It needs web search enabled for the
+         * organisation in the Console, otherwise the API says so. */
+        if (web_on) {
+            JsonArray *tools = json_array_new();
+            JsonObject *t = json_object_new();
+
+            json_object_set_string_member(t, "type", ANTHROPIC_SEARCH_TOOL);
+            json_object_set_string_member(t, "name", "web_search");
+            json_object_set_int_member(t, "max_uses",
+                                       ANTHROPIC_SEARCH_MAX_USES);
+            json_array_add_object_element(tools, t);
+            json_object_set_array_member(root, "tools", tools);
+            sent |= P_WEBSRCH;
+        }
         break;
     }
 
@@ -900,6 +1138,20 @@ static ProvRequest *prov_build_request(ProvId id, const char *host,
             sent |= P_THINK | (think == THINK_OFF ? S_DISABLED : 0);
         }
         json_object_set_object_member(root, "generationConfig", gc);
+        /* grounding with Google Search: a top-level tool, run by Google
+         * inside this request, with the sources in groundingMetadata.
+         * url_context is deliberately left out — a model that does not
+         * have it would fail the whole turn. */
+        if (web_on) {
+            JsonArray *tools = json_array_new();
+            JsonObject *t = json_object_new();
+
+            json_object_set_object_member(t, "google_search",
+                                          json_object_new());
+            json_array_add_object_element(tools, t);
+            json_object_set_array_member(root, "tools", tools);
+            sent |= P_WEBSRCH;
+        }
         break;
     }
 
@@ -908,8 +1160,19 @@ static ProvRequest *prov_build_request(ProvId id, const char *host,
 
         r->url = g_strdup_printf("%s/api/chat", base);
         json_object_set_string_member(root, "model", model);
-        json_object_set_array_member(root, "messages", ollama_messages(hist));
+        json_object_set_array_member(root, "messages",
+                                     ollama_messages(hist, web_on));
         json_object_set_boolean_member(root, "stream", stream);
+        if (gp->keep_alive[0]) {         /* a bare number means seconds */
+            char *end = NULL;
+            gint64 secs = g_ascii_strtoll(gp->keep_alive, &end, 10);
+
+            if (end != gp->keep_alive && !*end)
+                json_object_set_int_member(root, "keep_alive", secs);
+            else
+                json_object_set_string_member(root, "keep_alive",
+                                              gp->keep_alive);
+        }
         if (think != THINK_DEFAULT) {
             json_object_set_boolean_member(root, "think", think == THINK_ON);
             sent |= P_THINK | (think == THINK_OFF ? S_DISABLED : 0);
@@ -930,6 +1193,18 @@ static ProvRequest *prov_build_request(ProvId id, const char *host,
         if (seed_on) {
             json_object_set_int_member(opt, "seed", gp->seed);
             sent |= P_SEED;
+        }
+        /* Ollama executes nothing: these are declarations, and the
+         * calls come back in message.tool_calls for this client to run.
+         * Results run to thousands of tokens, and Ollama's default
+         * context would quietly drop the oldest of them, so a floor is
+         * put under num_ctx for the searching turns. */
+        if (web_on) {
+            json_object_set_array_member(root, "tools",
+                                         ollama_search_tools());
+            json_object_set_int_member(opt, "num_ctx",
+                                       OLLAMA_SEARCH_NUM_CTX);
+            sent |= P_WEBSRCH;
         }
         json_object_set_object_member(root, "options", opt);
         break;
@@ -956,8 +1231,22 @@ typedef struct {
     gint64      in_tok, out_tok;
     gboolean    truncated;      /* stopped by the output-token limit */
     char       *error;
+    char       *tool_calls;     /* Ollama: serialised message.tool_calls */
     JsonParser *jp;             /* reused for every streamed line */
 } ProvParser;
+
+/* The parser's own JsonParser is reused line by line, so nothing inside
+ * its tree may be kept: tool calls are serialised out at once. */
+static char *array_to_string(JsonArray *a)
+{
+    JsonNode *n = json_node_new(JSON_NODE_ARRAY);
+    char *s;
+
+    json_node_set_array(n, a);          /* takes a reference */
+    s = j_ser(n);
+    json_node_unref(n);
+    return s;
+}
 
 static ProvParser *prov_parser_new(ProvId id)
 {
@@ -975,12 +1264,23 @@ static void prov_parser_free(ProvParser *p)
         return;
     g_object_unref(p->jp);
     g_free(p->error);
+    g_free(p->tool_calls);
     g_free(p);
 }
 
 static const char *prov_parser_error(const ProvParser *p)
 {
     return p ? p->error : NULL;
+}
+
+/* transfers the serialised tool calls to the caller */
+static char *prov_parser_take_tool_calls(ProvParser *p)
+{
+    char *s = p ? p->tool_calls : NULL;
+
+    if (p)
+        p->tool_calls = NULL;
+    return s;
 }
 
 static gboolean prov_parser_truncated(const ProvParser *p)
@@ -1122,7 +1422,11 @@ static gboolean prov_parser_feed(ProvParser *p, const char *line,
             const char *sr = j_str(j_obj(o, "delta"), "stop_reason");
 
             p->out_tok = j_int(u, "output_tokens", p->out_tok);
-            if (sr && !strcmp(sr, "max_tokens"))
+            /* pause_turn: a long server-tool run (web search) was cut at
+             * a safe point and the turn is meant to be resumed, which is
+             * what the auto-continue path already does. */
+            if (sr && (!strcmp(sr, "max_tokens") ||
+                       !strcmp(sr, "pause_turn")))
                 p->truncated = TRUE;
         }
         break;
@@ -1154,10 +1458,16 @@ static gboolean prov_parser_feed(ProvParser *p, const char *line,
         if (m) {
             const char *t  = j_str(m, "content");
             const char *th = j_str(m, "thinking");
+            JsonArray *tc  = j_arr(m, "tool_calls");
+
             if (t && *t && text)
                 g_string_append(text, t);
             if (th && *th && think)
                 g_string_append(think, th);
+            if (tc && json_array_get_length(tc) > 0) {
+                g_free(p->tool_calls);      /* a later chunk wins */
+                p->tool_calls = array_to_string(tc);
+            }
         }
         if (j_bool(o, "done")) {
             const char *dr = j_str(o, "done_reason");
@@ -1177,7 +1487,8 @@ static gboolean prov_parser_feed(ProvParser *p, const char *line,
 static gboolean prov_parse_body(ProvId id, const char *body, gsize len,
                                 GString *text, GString *think,
                                 gint64 *in_tok, gint64 *out_tok,
-                                gboolean *truncated, char **error)
+                                gboolean *truncated, char **tool_calls,
+                                char **error)
 {
     JsonParser *jp;
     JsonNode *rn;
@@ -1190,6 +1501,8 @@ static gboolean prov_parse_body(ProvId id, const char *body, gsize len,
         *out_tok = -1;
     if (truncated)
         *truncated = FALSE;
+    if (tool_calls)
+        *tool_calls = NULL;
 
     jp = json_parser_new();
     if (!json_parser_load_from_data(jp, body ? body : "", (gssize)len, NULL)) {
@@ -1267,7 +1580,8 @@ static gboolean prov_parse_body(ProvId id, const char *body, gsize len,
                         g_string_append(think, t);
                 }
             }
-        if (sr && truncated && !strcmp(sr, "max_tokens"))
+        if (sr && truncated && (!strcmp(sr, "max_tokens") ||
+                                !strcmp(sr, "pause_turn")))
             *truncated = TRUE;
         if (u) {
             if (in_tok)
@@ -1307,10 +1621,14 @@ static gboolean prov_parse_body(ProvId id, const char *body, gsize len,
         if (m) {
             const char *t  = j_str(m, "content");
             const char *th = j_str(m, "thinking");
+            JsonArray *tc  = j_arr(m, "tool_calls");
+
             if (t && text)
                 g_string_append(text, t);
             if (th && think)
                 g_string_append(think, th);
+            if (tc && json_array_get_length(tc) > 0 && tool_calls)
+                *tool_calls = array_to_string(tc);
         }
         if (dr && truncated && !strcmp(dr, "length"))
             *truncated = TRUE;
@@ -1479,6 +1797,8 @@ static char **prov_parse_models(ProvId id, const char *body, gsize len)
 
 typedef struct App App;
 typedef struct ModelsJob ModelsJob;
+typedef struct SearchJob SearchJob;
+typedef struct ProbeJob ProbeJob;
 
 typedef struct {
     char    *name;       /* basename: display and <file name="..."> */
@@ -1489,9 +1809,19 @@ typedef struct {
 
 typedef struct {
     App         *app;
-    ProvRequest *req;
+    ProvRequest *req;          /* built by the worker thread */
     ProvId       prov;
     gboolean     stream;
+
+    /* request inputs: set by start_request(), read by the worker only */
+    char        *host, *model, *key;
+    GenParams    gp;
+    GPtrArray   *hist;         /* snapshot: refs on the (immutable) Msgs */
+    CURL        *curl;         /* app->curl / app->multi, borrowed: one */
+    CURLM       *multi;        /* request at a time uses them            */
+    gint64       t_start;      /* monotonic us: request started */
+    gint64       t_first;      /* ... first delta rendered; 0 = none yet */
+
     GThread     *thread;       /* joined by worker_done_idle / shutdown */
     gint         refs;         /* g_atomic: done path + one queued flush */
     gint         cancel;       /* g_atomic access */
@@ -1507,6 +1837,7 @@ typedef struct {
     char        *qkey;         /* "provider/model" the quirks belong to */
     guint        quirks;       /* quirks in force for this request */
     guint        retries;      /* auto-adapt resends so far */
+    char        *tool_calls;   /* Ollama: what the model asked us to run */
 
     /* worker -> main loop handoff, coalesced into one idle at a time */
     GMutex       q_lock;
@@ -1523,6 +1854,29 @@ struct ModelsJob {
     char   **names;
     GThread *thread;
     gint     cancel;           /* g_atomic access */
+};
+
+/* Ollama only: the searches the model asked for, run off the main loop */
+struct SearchJob {
+    App       *app;
+    char      *key;            /* ollama.com key, for the search service */
+    char      *calls;          /* serialised tool_calls to run */
+    GPtrArray *results;        /* Msg*, one per call, built on the thread */
+    GString   *trail;          /* queries and URLs, for the transcript */
+    char      *err;
+    GThread   *thread;
+    gint       cancel;         /* g_atomic access */
+};
+
+/* "Check": is web search actually usable for this provider and model? */
+struct ProbeJob {
+    App      *app;
+    ProvId    id;
+    char     *model, *host, *key;
+    char     *verdict;         /* what to show; set by the thread */
+    gboolean  ok;
+    GThread  *thread;
+    gint      cancel;          /* g_atomic access */
 };
 
 struct App {
@@ -1542,6 +1896,10 @@ struct App {
     GtkWidget     *temp_e, *topp_e, *maxtok_e, *seed_e;
     GtkWidget     *temp_cb, *topp_cb, *maxtok_cb, *seed_cb;   /* send it? */
     GtkWidget     *think_dd, *effort_dd, *adapt_cb, *cont_cb;
+    GtkWidget     *keep_e;            /* Ollama keep_alive */
+    GtkWidget     *web_cb;            /* give the model web access */
+    GtkWidget     *web_label;         /* what search is available here */
+    GtkWidget     *web_check_btn;
     GtkWidget     *quirk_label, *quirk_reset;
     GHashTable    *quirks;            /* "provider/model" -> learned P_* */
     GHashTable    *caps;              /* "provider/model" -> output limit */
@@ -1566,10 +1924,20 @@ struct App {
     GtkWidget     *cur_box;           /* reply bubble being streamed */
     GtkWidget     *cur_anchor;        /* the thinking toggle goes after this */
     GtkTextBuffer *cur_think_buf, *cur_text_buf;   /* NULL until needed */
+    gboolean       cur_has_content;   /* something was rendered into cur_box */
+    GtkWidget     *wait_label;        /* "waiting…" line in cur_box, or NULL */
+    guint          wait_id;           /* its elapsed-time ticker */
+    gint64         t_wait;            /* monotonic us: the wait began */
+    gint64         t_turn;            /* monotonic us: Send was pressed */
     guint          cont_count;        /* auto-continues for this turn */
     gboolean       continuing;        /* current request is a continuation */
+    guint          tool_rounds;       /* web searches run for this turn */
     Worker        *worker;
+    CURL          *curl;              /* chat handles, reused so connections */
+    CURLM         *multi;             /* (TCP + TLS) stay alive between turns */
     ModelsJob     *models_job;        /* model list being loaded, or NULL */
+    SearchJob     *search_job;        /* searches running, or NULL */
+    ProbeJob      *probe_job;         /* availability check, or NULL */
     gint64         total_in, total_out, requests;
     gboolean       quiet;             /* programmatic entry updates */
     gboolean       closing;           /* window gone: idles skip the UI */
@@ -1578,15 +1946,19 @@ struct App {
     /* attachments + saving */
     GPtrArray     *att;               /* Attachment*, sent with next turn */
     GtkWidget     *att_label, *att_clear_btn, *code_btn;
+    char          *chat_name;         /* given in "Save chat", or NULL */
+    guint          chat_fmt;          /* last format picked: 0 = .md, 1 = .json */
+    char          *chat_dir, *code_dir;   /* last folders saved to, or NULL */
 
     /* config staging (loaded before widgets exist) */
     int            cfg_provider;
     char          *cfg_model;
     double         cfg_temp, cfg_topp;
     gint64         cfg_maxtok, cfg_seed;
-    gboolean       cfg_stream, cfg_remember, cfg_adapt, cfg_cont;
+    gboolean       cfg_stream, cfg_remember, cfg_adapt, cfg_cont, cfg_web;
     gboolean       cfg_use_temp, cfg_use_topp, cfg_use_maxtok, cfg_use_seed;
     int            cfg_think, cfg_effort;
+    char          *cfg_keep;
 };
 
 /* ================================================================== */
@@ -1634,6 +2006,8 @@ static const char CHAT_CSS[] =
     ".note { font-size: smaller; }\n"
     ".note-error { color: #c01c28; }\n"
     ".cont-marker { font-size: smaller; font-style: italic; opacity: 0.7; }\n"
+    ".wait-note { font-size: smaller; font-style: italic; }\n"
+    ".name-hint { font-size: smaller; }\n"
     ".composer > label { font-size: smaller; font-weight: bold; opacity: 0.75; }\n"
     ".composer-input { border-radius: 6px; }\n"
     ".composer-input textview { padding: 4px; }\n";
@@ -1800,16 +2174,20 @@ static void chat_add(App *app, GtkWidget *w)
     chat_follow(app);
 }
 
+static void asst_wait_end(App *app);
+
 static void chat_clear(App *app)
 {
     GtkWidget *c;
 
     drag_scroll_stop(app);
+    asst_wait_end(app);
     while ((c = gtk_widget_get_first_child(app->chat_box)) != NULL)
         gtk_box_remove(GTK_BOX(app->chat_box), c);
     app->cur_box = NULL;
     app->cur_anchor = NULL;
     app->cur_think_buf = app->cur_text_buf = NULL;
+    app->cur_has_content = FALSE;
 }
 
 static GtkWidget *wrap_label(const char *text)
@@ -1907,7 +2285,69 @@ static void asst_begin(App *app)
     gtk_box_append(GTK_BOX(box), cap);
     app->cur_box = box;
     app->cur_anchor = cap;
+    app->cur_think_buf = app->cur_text_buf = NULL;
+    app->cur_has_content = FALSE;
     chat_add(app, box);
+}
+
+/* ---- the reply bubble exists from the moment Send is pressed; until
+ * the first delta arrives it shows how long the model has been silent -- */
+
+static gboolean wait_tick(gpointer data)
+{
+    App *app = data;
+    char *s;
+
+    if (app->closing || !app->wait_label) {
+        app->wait_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    s = g_strdup_printf("waiting for the model…  %.1f s",
+                        (double)(g_get_monotonic_time() - app->t_wait) / 1e6);
+    gtk_label_set_text(GTK_LABEL(app->wait_label), s);
+    g_free(s);
+    return G_SOURCE_CONTINUE;
+}
+
+static void asst_wait_end(App *app)
+{
+    if (app->wait_id) {
+        g_source_remove(app->wait_id);
+        app->wait_id = 0;
+    }
+    if (app->wait_label) {
+        GtkWidget *parent = gtk_widget_get_parent(app->wait_label);
+
+        if (parent)
+            gtk_box_remove(GTK_BOX(parent), app->wait_label);
+        app->wait_label = NULL;
+    }
+}
+
+static void asst_wait_begin(App *app)
+{
+    asst_wait_end(app);
+    if (!app->cur_box)
+        return;
+    app->wait_label = gtk_label_new("waiting for the model…");
+    gtk_widget_add_css_class(app->wait_label, "wait-note");
+    gtk_widget_add_css_class(app->wait_label, "dim-label");
+    gtk_widget_set_halign(app->wait_label, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(app->cur_box), app->wait_label);
+    app->t_wait = g_get_monotonic_time();
+    app->wait_id = g_timeout_add(100, wait_tick, app);
+}
+
+/* a reply bubble that never received anything is taken out again */
+static void asst_drop_if_empty(App *app)
+{
+    asst_wait_end(app);
+    if (app->cur_box && !app->cur_has_content) {
+        gtk_box_remove(GTK_BOX(app->chat_box), app->cur_box);
+        app->cur_box = NULL;
+        app->cur_anchor = NULL;
+        app->cur_think_buf = app->cur_text_buf = NULL;
+    }
 }
 
 static void on_think_toggle(GtkButton *b, gpointer data)
@@ -2135,6 +2575,14 @@ static void config_save(App *app)
         gtk_check_button_get_active(GTK_CHECK_BUTTON(app->adapt_cb)));
     g_key_file_set_boolean(kf, "gen", "auto_continue",
         gtk_check_button_get_active(GTK_CHECK_BUTTON(app->cont_cb)));
+    g_key_file_set_boolean(kf, "gen", "web_search",
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(app->web_cb)));
+    g_key_file_set_string(kf, "ollama", "keep_alive",
+        gtk_editable_get_text(GTK_EDITABLE(app->keep_e)));
+    if (app->chat_dir && *app->chat_dir)
+        g_key_file_set_string(kf, "ui", "chat_dir", app->chat_dir);
+    if (app->code_dir && *app->code_dir)
+        g_key_file_set_string(kf, "ui", "code_dir", app->code_dir);
     save_int_table(kf, "quirks", app->quirks);
     save_int_table(kf, "caps", app->caps);
     g_key_file_set_boolean(kf, "auth", "remember", remember);
@@ -2196,10 +2644,12 @@ static void config_load(App *app)
     app->cfg_remember = FALSE;
     app->cfg_adapt = TRUE;
     app->cfg_cont = TRUE;
+    app->cfg_web = FALSE;
     app->cfg_use_temp = TRUE;
     app->cfg_use_topp = FALSE;
     app->cfg_use_maxtok = FALSE;
     app->cfg_use_seed = FALSE;
+    app->cfg_keep = NULL;                  /* NULL: apply_config uses 30m */
 
     if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
         app->cfg_provider = g_key_file_get_integer(kf, "ui", "provider", NULL);
@@ -2222,6 +2672,11 @@ static void config_load(App *app)
             app->cfg_effort = 0;
         app->cfg_adapt = key_bool(kf, "gen", "auto_adapt", TRUE);
         app->cfg_cont = key_bool(kf, "gen", "auto_continue", TRUE);
+        app->cfg_web = key_bool(kf, "gen", "web_search", FALSE);
+        /* a key that is present but empty means: server default */
+        app->cfg_keep = g_key_file_get_string(kf, "ollama", "keep_alive", NULL);
+        app->chat_dir = g_key_file_get_string(kf, "ui", "chat_dir", NULL);
+        app->code_dir = g_key_file_get_string(kf, "ui", "code_dir", NULL);
         app->cfg_use_temp = key_bool(kf, "gen", "use_temperature", TRUE);
         app->cfg_use_topp = key_bool(kf, "gen", "use_top_p", FALSE);
         /* a missing switch (old config) means: let the model run to its
@@ -2281,6 +2736,7 @@ static char *quirk_names(guint q)
         { P_LEGACY, "adaptive thinking (budget used)" },
         { P_MCT, "max_tokens (max_completion_tokens used)" },
         { P_NODISPLAY, "thinking display" },
+        { P_WEBSRCH, "web search" },
     };
     GString *s = g_string_new(NULL);
     guint i;
@@ -2318,6 +2774,67 @@ static void quirks_refresh(App *app)
     g_free(k);
 }
 
+/* one line under the tick box: which mechanism this provider uses, or
+ * what is missing before it can search */
+static void web_refresh(App *app)
+{
+    const char *model = current_model(app);
+    const char *key = gtk_editable_get_text(GTK_EDITABLE(app->key_e));
+    guint q = model_quirks(app, app->prov_id, model);
+    WebState st = web_search_state(app->prov_id, model, key, q);
+    gboolean on = gtk_check_button_get_active(GTK_CHECK_BUTTON(app->web_cb));
+    const char *txt = "";
+    gboolean bad = TRUE;
+
+    switch (st) {
+    case WEB_OK:
+        bad = FALSE;
+        switch (app->prov_id) {
+        case PROV_GOOGLE:
+            txt = "Gemini: the google_search tool, run by Google inside "
+                  "the same request.";
+            break;
+        case PROV_ANTHROPIC:
+            txt = "Claude: the web_search server tool (max 5 searches a "
+                  "turn). Your organisation must have web search enabled "
+                  "in the Console.";
+            break;
+        case PROV_OPENAI:
+            txt = "OpenAI search model: web_search_options. These models "
+                  "always search before answering.";
+            break;
+        default:
+            txt = "Ollama does not search itself: this client runs "
+                  "web_search / web_fetch against ollama.com with the key "
+                  "above, then asks the model again.";
+            break;
+        }
+        break;
+    case WEB_NEEDS_KEY:
+        txt = "Needs an ollama.com API key in the pad above (a free "
+              "account) — that is what runs the searches, not the local "
+              "server.";
+        break;
+    case WEB_MODEL:
+        txt = "/chat/completions can only search on OpenAI's search "
+              "models (gpt-5-search-api). Not sent for this model.";
+        break;
+    case WEB_LEARNED:
+        txt = "This API refused the search tool for this model; it is no "
+              "longer sent. Reset below to try again.";
+        break;
+    }
+    gtk_label_set_text(GTK_LABEL(app->web_label), txt);
+    gtk_widget_set_visible(app->web_label, on);
+    if (bad)
+        gtk_widget_add_css_class(app->web_label, "note-error");
+    else
+        gtk_widget_remove_css_class(app->web_label, "note-error");
+    gtk_widget_set_sensitive(app->web_check_btn,
+                             on && app->prov_id == PROV_OLLAMA &&
+                             !app->probe_job);
+}
+
 static void quirks_learn(App *app, const char *key, guint add)
 {
     guint old = GPOINTER_TO_UINT(g_hash_table_lookup(app->quirks, key));
@@ -2325,6 +2842,7 @@ static void quirks_learn(App *app, const char *key, guint add)
     g_hash_table_replace(app->quirks, g_strdup(key),
                          GUINT_TO_POINTER((old | add) & Q_MASK));
     quirks_refresh(app);
+    web_refresh(app);
     config_save(app);
 }
 
@@ -2353,6 +2871,16 @@ static void gen_params(App *app, const char *model, GenParams *gp)
     gp->think      = (t <= THINK_OFF) ? (int)t : THINK_DEFAULT;
     gp->effort     = (e < G_N_ELEMENTS(EFFORTS)) ? EFFORTS[e] : NULL;
     gp->quirks     = model_quirks(app, app->prov_id, model);
+    /* the tick box is an intent; only send a tool the request can carry */
+    gp->web_search =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(app->web_cb)) &&
+        web_search_state(app->prov_id, model,
+                         gtk_editable_get_text(GTK_EDITABLE(app->key_e)),
+                         gp->quirks) == WEB_OK;
+    g_strlcpy(gp->keep_alive,
+              gtk_editable_get_text(GTK_EDITABLE(app->keep_e)),
+              sizeof gp->keep_alive);
+    g_strstrip(gp->keep_alive);
 }
 
 /* gtk_editable_set_text() deletes, then inserts, emitting "changed" for
@@ -2391,9 +2919,22 @@ static void provider_apply(App *app)
         gtk_editable_set_text(GTK_EDITABLE(app->model_entry), model);
         g_free(model);
     }
-    gtk_widget_set_sensitive(app->key_e, id != PROV_OLLAMA);
+    /* the Ollama row is not keyless any more: the chat needs no key, but
+     * ollama.com's search service does, so the field stays usable and
+     * only its meaning changes. It is never sent to the local server. */
+    /* key_e is a GtkPasswordEntry: not a GtkEntry, and its placeholder
+     * is a property with no setter of its own */
+    g_object_set(app->key_e, "placeholder-text",
+        id == PROV_OLLAMA ? "ollama.com key — web search only" : "API key",
+        NULL);
+    gtk_widget_set_tooltip_text(app->key_e, id == PROV_OLLAMA
+        ? "Only used to run web searches against ollama.com. It is never "
+          "sent to your local Ollama server."
+        : "The provider's API key.");
+    gtk_widget_set_sensitive(app->keep_e, id == PROV_OLLAMA);
     set_status(app, "Provider: %s", prov_get(id)->label);
     quirks_refresh(app);
+    web_refresh(app);
     g_free(key);
     g_free(host);
 }
@@ -2435,7 +2976,13 @@ static void apply_config(App *app)
                                (guint)app->cfg_effort);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(app->adapt_cb), app->cfg_adapt);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(app->cont_cb), app->cfg_cont);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(app->web_cb), app->cfg_web);
+    gtk_editable_set_text(GTK_EDITABLE(app->keep_e),
+                          app->cfg_keep ? app->cfg_keep : "30m");
+    g_free(app->cfg_keep);
+    app->cfg_keep = NULL;
     quirks_refresh(app);
+    web_refresh(app);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(app->remember_cb),
                                 app->cfg_remember);
 }
@@ -2448,11 +2995,13 @@ static void sync_system(App *app)
     gboolean had = first && !g_strcmp0(first->role, "system");
 
     if (had) {
-        g_free(first->text);
-        first->text = sys;                     /* takes ownership */
-        sys = NULL;
-        if (!first->text || !*first->text)
+        if (!sys || !*sys) {
             g_ptr_array_remove_index(app->history, 0);
+        } else if (g_strcmp0(first->text, sys)) {
+            /* a running request may still be reading the old entry */
+            g_ptr_array_index(app->history, 0) = msg_new("system", sys);
+            msg_unref(first);
+        }
     } else if (sys && *sys) {
         g_ptr_array_insert(app->history, 0, msg_new("system", sys));
     }
@@ -2578,8 +3127,10 @@ static void att_refresh(App *app)
 }
 
 /* the user turn as the model sees it: typed text, inlined text files,
- * images as separate base64 parts */
-static Msg *compose_user_msg(GPtrArray *att, const char *input)
+ * images as separate base64 parts. With `take` the image data moves into
+ * the message (the attachments are about to be dropped anyway); without
+ * it, it is copied. */
+static Msg *compose_user_msg(GPtrArray *att, const char *input, gboolean take)
 {
     GString *t = g_string_new(input);
     Msg *m;
@@ -2594,9 +3145,10 @@ static Msg *compose_user_msg(GPtrArray *att, const char *input)
         n = strlen(a->data);
         if (t->len)
             g_string_append(t, "\n\n");
-        g_string_append_printf(t, "<file name=\"%s\">\n%s%s</file>",
-                               a->name, a->data,
-                               (n && a->data[n - 1] == '\n') ? "" : "\n");
+        g_string_append_printf(t, "<file name=\"%s\">\n", a->name);
+        g_string_append_len(t, a->data, (gssize)n);
+        g_string_append(t, (n && a->data[n - 1] == '\n') ? "</file>"
+                                                         : "\n</file>");
     }
     m = msg_new("user", t->str);
     g_string_free(t, TRUE);
@@ -2607,7 +3159,12 @@ static Msg *compose_user_msg(GPtrArray *att, const char *input)
             continue;
         if (!m->images)
             m->images = g_ptr_array_new_with_free_func(g_free);
-        g_ptr_array_add(m->images, g_strdup(a->data));
+        if (take) {
+            g_ptr_array_add(m->images, a->data);
+            a->data = NULL;
+        } else {
+            g_ptr_array_add(m->images, g_strdup(a->data));
+        }
     }
     return m;
 }
@@ -2618,6 +3175,9 @@ static Msg *preview_copy(const Msg *src)
 {
     Msg *m = msg_new(src->role, src->text);
     guint k;
+
+    m->tool_calls = g_strdup(src->tool_calls);
+    m->tool_name = g_strdup(src->tool_name);
 
     if (src->images && src->images->len) {
         m->images = g_ptr_array_new_with_free_func(g_free);
@@ -2639,8 +3199,9 @@ static Msg *preview_copy(const Msg *src)
 
 typedef struct {
     char *lang;          /* lower-case info word, may be NULL */
-    char *name;          /* file name from the info string, may be NULL */
+    char *name;          /* file name: info string or "Save code", may be NULL */
     char *code;
+    gboolean skip;       /* unticked in the "Save code" name dialog */
 } CodeBlock;
 
 static void code_block_free(gpointer p)
@@ -2876,6 +3437,199 @@ static GPtrArray *last_code_blocks(App *app)
 /*  file dialogs: attach, save chat, save code                        */
 /* ================================================================== */
 
+/* ------------------------------------------------------------------ */
+/*  names for saved chats and code files                              */
+/* ------------------------------------------------------------------ */
+
+/* A file name from what was typed: path separators and control
+ * characters become '_', anything else (spaces, æøå, …) is kept.
+ * NULL if nothing usable is left. */
+static char *file_name_clean(const char *s)
+{
+    char *b = g_strstrip(g_strdup(s ? s : "")), *p;
+    gsize n;
+
+    for (p = b; *p; p++)
+        if (*p == '/' || *p == '\\' || (guchar)*p < 0x20 || *p == 0x7f)
+            *p = '_';
+    n = strlen(b);
+    while (n && (b[n - 1] == '.' || b[n - 1] == ' '))
+        b[--n] = '\0';
+    if (!*b) {
+        g_free(b);
+        return NULL;
+    }
+    return b;
+}
+
+static char *chat_date_name(void)
+{
+    GDateTime *now = g_date_time_new_now_local();
+    char *s = g_date_time_format(now, "chat-%Y%m%d-%H%M");
+
+    g_date_time_unref(now);
+    return s;
+}
+
+/* the opening words of the first prompt, else chat-<date> */
+static char *chat_suggest_name(App *app)
+{
+    guint i;
+
+    for (i = 0; i < app->history->len; i++) {
+        Msg *m = g_ptr_array_index(app->history, i);
+        const char *t = m->text ? m->text : "", *eol;
+        char *line, *cut, *sp, *clean;
+
+        if (g_strcmp0(m->role, "user"))
+            continue;
+        while (g_ascii_isspace(*t))
+            t++;
+        if (!*t || g_str_has_prefix(t, "<file name="))
+            break;
+        eol = strpbrk(t, "\r\n");
+        line = eol ? g_strndup(t, (gsize)(eol - t)) : g_strdup(t);
+        cut = g_utf8_substring(line, 0, MIN(g_utf8_strlen(line, -1), 48));
+        if (strlen(cut) < strlen(line) && (sp = strrchr(cut, ' ')) != NULL &&
+            sp - cut > 16)
+            *sp = '\0';                    /* do not stop inside a word */
+        clean = file_name_clean(cut);
+        g_free(cut);
+        g_free(line);
+        if (clean)
+            return clean;
+        break;
+    }
+    return chat_date_name();
+}
+
+/* the chat's name also titles the window */
+static void chat_set_name(App *app, const char *name)
+{
+    char *title;
+
+    if (name != app->chat_name) {
+        g_free(app->chat_name);
+        app->chat_name = (name && *name) ? g_strdup(name) : NULL;
+    }
+    if (app->closing)
+        return;
+    title = app->chat_name ? g_strdup_printf("%s — ollama-gui", app->chat_name)
+                           : g_strdup(APP_TITLE);
+    gtk_window_set_title(app->win, title);
+    g_free(title);
+}
+
+/* the modal name window shown by "Save chat…" and "Save code…" */
+typedef struct {
+    App       *app;
+    GtkWindow *win;
+    GtkWidget *name_e, *fmt_dd;   /* chat: name and format */
+    GPtrArray *blocks;            /* code: CodeBlock*, a reference */
+    GPtrArray *entries, *checks;  /* code: per-block widgets, borrowed;
+                                   * a check is NULL for a single block */
+} NameDlg;
+
+static void name_dlg_free(NameDlg *d)
+{
+    if (d->blocks)
+        g_ptr_array_unref(d->blocks);
+    if (d->entries)
+        g_ptr_array_unref(d->entries);
+    if (d->checks)
+        g_ptr_array_unref(d->checks);
+    g_free(d);
+}
+
+static gboolean on_name_dlg_key(GtkEventControllerKey *c, guint keyval,
+                                guint keycode, GdkModifierType state,
+                                gpointer win)
+{
+    (void)c;
+    (void)keycode;
+    (void)state;
+    if (keyval != GDK_KEY_Escape)
+        return FALSE;
+    gtk_window_close(GTK_WINDOW(win));
+    return TRUE;
+}
+
+static GtkWidget *hint_label(const char *text)
+{
+    GtkWidget *l = gtk_label_new(text);
+
+    gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+    gtk_widget_add_css_class(l, "name-hint");
+    gtk_widget_add_css_class(l, "dim-label");
+    return l;
+}
+
+/* Window with an empty content box above a Cancel / <ok> row. Enter in
+ * an entry presses <ok>, Escape cancels. `d` is freed with the window. */
+static NameDlg *name_dlg_new(App *app, const char *title, const char *ok_label,
+                             GCallback on_ok, GtkWidget **content)
+{
+    NameDlg *d = g_new0(NameDlg, 1);
+    GtkWidget *win = gtk_window_new();
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *ok = gtk_button_new_with_label(ok_label);
+    GtkEventController *key = gtk_event_controller_key_new();
+
+    d->app = app;
+    d->win = GTK_WINDOW(win);
+    gtk_window_set_title(d->win, title);
+    gtk_window_set_transient_for(d->win, app->win);
+    gtk_window_set_modal(d->win, TRUE);
+    gtk_window_set_destroy_with_parent(d->win, TRUE);
+    gtk_window_set_default_size(d->win, 480, -1);
+    margins(outer, 12);
+    *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_vexpand(*content, TRUE);
+    gtk_box_append(GTK_BOX(outer), *content);
+    gtk_widget_set_halign(row, GTK_ALIGN_END);
+    gtk_widget_add_css_class(ok, "suggested-action");
+    gtk_box_append(GTK_BOX(row), cancel);
+    gtk_box_append(GTK_BOX(row), ok);
+    gtk_box_append(GTK_BOX(outer), row);
+    gtk_window_set_child(d->win, outer);
+    gtk_window_set_default_widget(d->win, ok);
+    g_signal_connect_swapped(cancel, "clicked",
+                             G_CALLBACK(gtk_window_close), win);
+    g_signal_connect(ok, "clicked", on_ok, d);
+    g_signal_connect(key, "key-pressed", G_CALLBACK(on_name_dlg_key), win);
+    gtk_widget_add_controller(win, key);
+    g_signal_connect_swapped(win, "destroy", G_CALLBACK(name_dlg_free), d);
+    return d;
+}
+
+/* open the file dialog where the last file of this kind went */
+static void dialog_set_folder(GtkFileDialog *fd, const char *dir)
+{
+    GFile *f;
+
+    if (!dir || !*dir)
+        return;
+    f = g_file_new_for_path(dir);
+    gtk_file_dialog_set_initial_folder(fd, f);
+    g_object_unref(f);
+}
+
+static void remember_dir(App *app, char **slot, GFile *dir)
+{
+    char *p = dir ? g_file_get_path(dir) : NULL;
+
+    if (p && g_strcmp0(p, *slot)) {
+        g_free(*slot);
+        *slot = p;
+        config_save_later(app);
+    } else {
+        g_free(p);
+    }
+}
+
 /* TRUE when the dialog produced nothing; silent if the user cancelled */
 static gboolean dialog_aborted(App *app, GError *err)
 {
@@ -2986,11 +3740,13 @@ static char *chat_markdown(App *app)
     char *ts = g_date_time_format(now, "%Y-%m-%d %H:%M");
     guint i;
 
-    g_string_append_printf(s, "# Chat transcript\n\n*%s · %s · %s*\n",
+    g_string_append_printf(s, "# %s\n\n*%s · %s · %s*\n",
+        app->chat_name ? app->chat_name : "Chat transcript",
         prov_get(app->prov_id)->label, current_model(app), ts);
     for (i = 0; i < app->history->len; i++) {
         Msg *m = g_ptr_array_index(app->history, i);
         const char *who = !g_strcmp0(m->role, "system")    ? "System"
+                        : !g_strcmp0(m->role, "tool")      ? "Web search"
                         : !g_strcmp0(m->role, "assistant") ? "Assistant"
                                                            : "User";
 
@@ -3013,12 +3769,14 @@ static char *chat_json(App *app)
     GDateTime *now = g_date_time_new_now_local();
     char *ts = g_date_time_format_iso8601(now), *out;
 
+    if (app->chat_name)
+        json_object_set_string_member(root, "title", app->chat_name);
     json_object_set_string_member(root, "provider",
                                   prov_get(app->prov_id)->id_name);
     json_object_set_string_member(root, "model", current_model(app));
     json_object_set_string_member(root, "saved", ts);
     json_object_set_array_member(root, "messages",
-                                 ollama_messages(app->history));
+                                 ollama_messages(app->history, TRUE));
     json_node_take_object(node, root);
     out = node_to_string(node, TRUE);
     json_node_unref(node);
@@ -3044,6 +3802,11 @@ static void save_chat_done(GObject *src, GAsyncResult *res, gpointer data)
     body = g_str_has_suffix(lower, ".json") ? chat_json(app)
                                             : chat_markdown(app);
     if (write_text(f, body, &why)) {
+        GFile *dir = g_file_get_parent(f);
+
+        remember_dir(app, &app->chat_dir, dir);
+        if (dir)
+            g_object_unref(dir);
         set_status(app, "chat saved: %s", base);
     } else {
         show_error(app, why);
@@ -3055,11 +3818,56 @@ static void save_chat_done(GObject *src, GAsyncResult *res, gpointer data)
     g_object_unref(f);
 }
 
+/* name dialog confirmed: on to the file dialog, name filled in */
+static void on_chat_name_ok(GtkButton *b, gpointer data)
+{
+    NameDlg *d = data;
+    App *app = d->app;
+    char *name = file_name_clean(
+                     gtk_editable_get_text(GTK_EDITABLE(d->name_e)));
+    char *lower, *fname;
+    GtkFileDialog *fd;
+    gsize n;
+
+    (void)b;
+    app->chat_fmt =
+        gtk_drop_down_get_selected(GTK_DROP_DOWN(d->fmt_dd)) == 1 ? 1 : 0;
+    if (!name)
+        name = chat_date_name();
+    /* a typed extension picks the format and is not part of the title */
+    lower = g_ascii_strdown(name, -1);
+    n = strlen(name);
+    if (n > 5 && g_str_has_suffix(lower, ".json")) {
+        app->chat_fmt = 1;
+        name[n - 5] = '\0';
+    } else if (n > 3 && g_str_has_suffix(lower, ".md")) {
+        app->chat_fmt = 0;
+        name[n - 3] = '\0';
+    }
+    g_free(lower);
+    chat_set_name(app, name);
+    fname = g_strconcat(name, app->chat_fmt ? ".json" : ".md", NULL);
+
+    fd = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(fd, "Save chat");
+    gtk_file_dialog_set_initial_name(fd, fname);
+    dialog_set_folder(fd, app->chat_dir);
+    gtk_file_dialog_save(fd, app->win, NULL, save_chat_done, app);
+    g_object_unref(fd);
+    g_free(fname);
+    g_free(name);
+    gtk_window_destroy(d->win);            /* frees d */
+}
+
+/* "Save chat…": ask for the chat's name and format first */
 static void on_save_chat(GtkButton *b, gpointer data)
 {
+    static const char *const fmts[] = {
+        "Markdown (.md)", "JSON, full history with images (.json)", NULL
+    };
     App *app = data;
-    GtkFileDialog *d;
-    GDateTime *now;
+    NameDlg *d;
+    GtkWidget *box, *grid, *w;
     char *name;
     guint i, turns = 0;
 
@@ -3073,15 +3881,37 @@ static void on_save_chat(GtkButton *b, gpointer data)
         set_status(app, "nothing to save yet");
         return;
     }
-    now = g_date_time_new_now_local();
-    name = g_date_time_format(now, "chat-%Y%m%d-%H%M.md");
-    d = gtk_file_dialog_new();
-    gtk_file_dialog_set_title(d, "Save chat (.md = Markdown, .json = full history)");
-    gtk_file_dialog_set_initial_name(d, name);
-    gtk_file_dialog_save(d, app->win, NULL, save_chat_done, app);
-    g_object_unref(d);
+    d = name_dlg_new(app, "Save chat", "Choose location…",
+                     G_CALLBACK(on_chat_name_ok), &box);
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+
+    w = gtk_label_new("Name");
+    gtk_widget_set_halign(w, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), w, 0, 0, 1, 1);
+    d->name_e = gtk_entry_new();
+    gtk_widget_set_hexpand(d->name_e, TRUE);
+    gtk_entry_set_activates_default(GTK_ENTRY(d->name_e), TRUE);
+    gtk_grid_attach(GTK_GRID(grid), d->name_e, 1, 0, 1, 1);
+
+    w = gtk_label_new("Format");
+    gtk_widget_set_halign(w, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), w, 0, 1, 1, 1);
+    d->fmt_dd = gtk_drop_down_new_from_strings(fmts);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(d->fmt_dd), app->chat_fmt);
+    gtk_grid_attach(GTK_GRID(grid), d->fmt_dd, 1, 1, 1, 1);
+
+    gtk_box_append(GTK_BOX(box), grid);
+    gtk_box_append(GTK_BOX(box), hint_label(
+        "The name becomes the file name, the title inside the file and "
+        "the window title."));
+
+    name = app->chat_name ? g_strdup(app->chat_name) : chat_suggest_name(app);
+    gtk_editable_set_text(GTK_EDITABLE(d->name_e), name);
     g_free(name);
-    g_date_time_unref(now);
+    gtk_window_present(d->win);
+    gtk_widget_grab_focus(d->name_e);
 }
 
 typedef struct {
@@ -3134,6 +3964,7 @@ static void save_code_file_done(GObject *src, GAsyncResult *res, gpointer data)
     GError *err = NULL;
     GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, &err);
     char *why = NULL, *base;
+    guint i;
 
     if (dialog_aborted(app, err) || !f) {
         if (f)
@@ -3142,7 +3973,17 @@ static void save_code_file_done(GObject *src, GAsyncResult *res, gpointer data)
         return;
     }
     base = g_file_get_basename(f);
-    if (write_code(f, g_ptr_array_index(job->blocks, 0), &why)) {
+    for (i = 0; i < job->blocks->len; i++)       /* the one ticked block */
+        if (!((CodeBlock *)g_ptr_array_index(job->blocks, i))->skip)
+            break;
+    if (i == job->blocks->len) {
+        set_status(app, "no code block selected");
+    } else if (write_code(f, g_ptr_array_index(job->blocks, i), &why)) {
+        GFile *dir = g_file_get_parent(f);
+
+        remember_dir(app, &app->code_dir, dir);
+        if (dir)
+            g_object_unref(dir);
         set_status(app, "code saved: %s", base);
     } else {
         show_error(app, why);
@@ -3162,7 +4003,7 @@ static void save_code_dir_done(GObject *src, GAsyncResult *res, gpointer data)
                                                       res, &err);
     GString *bad;
     char *dname;
-    guint i, ok = 0;
+    guint i, ok = 0, want = 0;
 
     if (dialog_aborted(app, err) || !dir) {
         if (dir)
@@ -3173,9 +4014,14 @@ static void save_code_dir_done(GObject *src, GAsyncResult *res, gpointer data)
     bad = g_string_new(NULL);
     for (i = 0; i < job->blocks->len; i++) {
         CodeBlock *b = g_ptr_array_index(job->blocks, i);
-        char *name = code_file_name(b, i, job->blocks->len), *why = NULL;
-        GFile *f = unique_child(dir, name);
+        char *name, *why = NULL;
+        GFile *f;
 
+        if (b->skip)
+            continue;
+        want++;
+        name = code_file_name(b, i, job->blocks->len);
+        f = unique_child(dir, name);
         if (write_code(f, b, &why)) {
             ok++;
         } else {
@@ -3186,8 +4032,9 @@ static void save_code_dir_done(GObject *src, GAsyncResult *res, gpointer data)
         g_free(name);
     }
     dname = g_file_get_basename(dir);
-    set_status(app, "%u of %u code files saved in %s",
-               ok, job->blocks->len, dname);
+    if (ok)
+        remember_dir(app, &app->code_dir, dir);
+    set_status(app, "%u of %u code files saved in %s", ok, want, dname);
     if (bad->len)
         show_error(app, bad->str);
     g_free(dname);
@@ -3196,12 +4043,71 @@ static void save_code_dir_done(GObject *src, GAsyncResult *res, gpointer data)
     code_job_free(job);
 }
 
+/* name dialog confirmed: one ticked block goes through a save dialog,
+ * several go into a folder */
+static void on_code_names_ok(GtkButton *b, gpointer data)
+{
+    NameDlg *d = data;
+    App *app = d->app;
+    CodeBlock *one = NULL;
+    CodeJob *job;
+    GtkFileDialog *fd;
+    guint i, n = 0;
+
+    (void)b;
+    for (i = 0; i < d->blocks->len; i++) {
+        CodeBlock *cb = g_ptr_array_index(d->blocks, i);
+        GtkWidget *chk = g_ptr_array_index(d->checks, i);
+        char *name = file_name_clean(gtk_editable_get_text(
+                         GTK_EDITABLE(g_ptr_array_index(d->entries, i))));
+
+        cb->skip = chk && !gtk_check_button_get_active(GTK_CHECK_BUTTON(chk));
+        if (name) {
+            g_free(cb->name);
+            cb->name = name;
+        } else if (!cb->name) {            /* emptied: back to the default */
+            cb->name = code_file_name(cb, i, d->blocks->len);
+        }
+        if (!cb->skip) {
+            n++;
+            if (!one)
+                one = cb;
+        }
+    }
+    if (!n) {                              /* keep the dialog open */
+        gtk_window_set_title(d->win, "Save code — tick at least one block");
+        return;
+    }
+    job = g_new0(CodeJob, 1);
+    job->app = app;
+    job->blocks = g_ptr_array_ref(d->blocks);
+    fd = gtk_file_dialog_new();
+    dialog_set_folder(fd, app->code_dir);
+    if (n == 1) {
+        gtk_file_dialog_set_title(fd, "Save code");
+        gtk_file_dialog_set_initial_name(fd, one->name);
+        gtk_file_dialog_save(fd, app->win, NULL, save_code_file_done, job);
+    } else {
+        char *title = g_strdup_printf("Folder for %u code files", n);
+
+        gtk_file_dialog_set_title(fd, title);
+        gtk_file_dialog_select_folder(fd, app->win, NULL,
+                                      save_code_dir_done, job);
+        g_free(title);
+    }
+    g_object_unref(fd);
+    gtk_window_destroy(d->win);            /* frees d */
+}
+
+/* "Save code…": one editable file name per code block of the latest
+ * reply that has any */
 static void on_save_code(GtkButton *b, gpointer data)
 {
     App *app = data;
     GPtrArray *blocks = last_code_blocks(app);
-    GtkFileDialog *d;
-    CodeJob *job;
+    NameDlg *d;
+    GtkWidget *box, *grid, *sw;
+    guint i;
 
     (void)b;
     if (!blocks) {
@@ -3209,26 +4115,585 @@ static void on_save_code(GtkButton *b, gpointer data)
         gtk_widget_set_sensitive(app->code_btn, FALSE);
         return;
     }
-    job = g_new0(CodeJob, 1);
-    job->app = app;
-    job->blocks = blocks;
-    d = gtk_file_dialog_new();
-    if (blocks->len == 1) {
-        char *name = code_file_name(g_ptr_array_index(blocks, 0), 0, 1);
+    d = name_dlg_new(app, blocks->len == 1 ? "Save code" : "Save code files",
+                     blocks->len == 1 ? "Choose location…" : "Choose folder…",
+                     G_CALLBACK(on_code_names_ok), &box);
+    d->blocks = blocks;
+    d->entries = g_ptr_array_new();
+    d->checks = g_ptr_array_new();
+    gtk_box_append(GTK_BOX(box), hint_label(blocks->len == 1
+        ? "File name for the code block of the latest reply."
+        : "File names for the code blocks of the latest reply. Untick a "
+          "block to leave it out; hover a block to see how it starts."));
 
-        gtk_file_dialog_set_title(d, "Save code");
-        gtk_file_dialog_set_initial_name(d, name);
-        gtk_file_dialog_save(d, app->win, NULL, save_code_file_done, job);
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+    for (i = 0; i < blocks->len; i++) {
+        CodeBlock *cb = g_ptr_array_index(blocks, i);
+        char *name = code_file_name(cb, i, blocks->len);
+        char *head = g_strndup(cb->code, 400);
+        char *tip = g_utf8_make_valid(head, -1);
+        char *lbl;
+        const char *p;
+        guint lines = 0;
+        GtkWidget *tag, *e = gtk_entry_new();
+
+        for (p = cb->code; *p; p++)
+            if (*p == '\n')
+                lines++;
+        lbl = g_strdup_printf("%u · %s · %u line%s", i + 1,
+                              cb->lang ? cb->lang : "text", lines,
+                              lines == 1 ? "" : "s");
+        if (blocks->len == 1) {
+            tag = gtk_label_new(lbl);
+            gtk_widget_set_halign(tag, GTK_ALIGN_START);
+            g_ptr_array_add(d->checks, NULL);
+        } else {
+            tag = gtk_check_button_new_with_label(lbl);
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(tag), TRUE);
+            g_object_bind_property(tag, "active", e, "sensitive",
+                                   G_BINDING_SYNC_CREATE);
+            g_ptr_array_add(d->checks, tag);
+        }
+        gtk_widget_set_tooltip_text(tag, tip);
+        gtk_editable_set_text(GTK_EDITABLE(e), name);
+        gtk_widget_set_hexpand(e, TRUE);
+        gtk_entry_set_activates_default(GTK_ENTRY(e), TRUE);
+        gtk_grid_attach(GTK_GRID(grid), tag, 0, (int)i, 1, 1);
+        gtk_grid_attach(GTK_GRID(grid), e, 1, (int)i, 1, 1);
+        g_ptr_array_add(d->entries, e);
+        g_free(lbl);
+        g_free(tip);
+        g_free(head);
         g_free(name);
-    } else {
-        char *title = g_strdup_printf("Folder for %u code files", blocks->len);
-
-        gtk_file_dialog_set_title(d, title);
-        gtk_file_dialog_select_folder(d, app->win, NULL,
-                                      save_code_dir_done, job);
-        g_free(title);
     }
-    g_object_unref(d);
+    sw = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sw),
+                                                     TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(sw), 380);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), grid);
+    gtk_box_append(GTK_BOX(box), sw);
+
+    gtk_window_present(d->win);
+    gtk_widget_grab_focus(g_ptr_array_index(d->entries, 0));
+}
+
+/* ================================================================== */
+/*  web search: running the tools Ollama asked for, and the check     */
+/* ================================================================== */
+
+static void start_request(App *app, guint retries);
+static void turn_finish_ui(App *app);
+
+static size_t collect_write_cb(char *ptr, size_t s, size_t n, void *ud)
+{
+    g_string_append_len((GString *)ud, ptr, (gssize)(s * n));
+    return s * n;
+}
+
+/* so Stop is noticed while a search is in flight */
+static int post_progress(void *ud, curl_off_t dltotal, curl_off_t dlnow,
+                         curl_off_t ultotal, curl_off_t ulnow)
+{
+    gint *cancel = ud;
+
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    return (cancel && g_atomic_int_get(cancel)) ? 1 : 0;
+}
+
+/* blocking JSON POST on its own handle; returns the body or NULL */
+static char *http_post_json(const char *url, const char *body,
+                            const char *bearer, gint *cancel,
+                            long *code_out, char **err)
+{
+    GString *out = g_string_new(NULL);
+    struct curl_slist *h = NULL;
+    CURL *c = curl_easy_init();
+    CURLcode rc;
+    long code = 0;
+
+    if (!c) {
+        *err = g_strdup("curl init failed");
+        g_string_free(out, TRUE);
+        return NULL;
+    }
+    h = curl_slist_append(h, "Content-Type: application/json");
+    h = curl_slist_append(h, "Accept: application/json");
+    h = curl_slist_append(h, "Expect:");
+    if (bearer && *bearer) {
+        char *line = g_strdup_printf("Authorization: Bearer %s", bearer);
+
+        h = curl_slist_append(h, line);
+        g_free(line);
+    }
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE,
+                     (curl_off_t)strlen(body));
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect_write_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, post_progress);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, SEARCH_HTTP_TIMEOUT);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "ollama-gui/1.2");
+    rc = curl_easy_perform(c);
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(h);
+    curl_easy_cleanup(c);
+    if (code_out)
+        *code_out = code;
+    if (rc != CURLE_OK) {
+        *err = g_strdup_printf("%s", curl_easy_strerror(rc));
+        g_string_free(out, TRUE);
+        return NULL;
+    }
+    return g_string_free(out, FALSE);
+}
+
+/* Ollama sends arguments as an object; some builds send a JSON string */
+static char *tool_arg(JsonObject *fn, const char *name)
+{
+    JsonNode *n;
+    JsonObject *args;
+    const char *s;
+
+    if (!fn || !json_object_has_member(fn, "arguments"))
+        return NULL;
+    n = json_object_get_member(fn, "arguments");
+    if (JSON_NODE_HOLDS_OBJECT(n)) {
+        args = json_node_get_object(n);
+        s = j_str(args, name);
+        return s ? g_strdup(s) : NULL;
+    }
+    if (JSON_NODE_HOLDS_VALUE(n)) {
+        JsonNode *parsed = parse_json_node(json_node_get_string(n));
+        char *out = NULL;
+
+        if (parsed && JSON_NODE_HOLDS_OBJECT(parsed)) {
+            s = j_str(json_node_get_object(parsed), name);
+            out = s ? g_strdup(s) : NULL;
+        }
+        if (parsed)
+            json_node_unref(parsed);
+        return out;
+    }
+    return NULL;
+}
+
+/* {"results":[{title,url,content}…]} -> text for the model, and the
+ * URLs for the transcript */
+static char *format_search(const char *body, GString *trail)
+{
+    JsonParser *jp = json_parser_new();
+    GString *out = g_string_new(NULL);
+    JsonNode *rn;
+    JsonArray *res = NULL;
+    guint i;
+
+    if (json_parser_load_from_data(jp, body ? body : "", -1, NULL)) {
+        rn = json_parser_get_root(jp);
+        if (rn && JSON_NODE_HOLDS_OBJECT(rn))
+            res = j_arr(json_node_get_object(rn), "results");
+    }
+    if (!res || json_array_get_length(res) == 0) {
+        g_object_unref(jp);
+        g_string_free(out, TRUE);
+        return g_strdup("No results.");
+    }
+    for (i = 0; i < json_array_get_length(res); i++) {
+        JsonObject *r = json_array_get_object_element(res, i);
+        const char *title = j_str(r, "title");
+        const char *url = j_str(r, "url");
+        const char *content = j_str(r, "content");
+
+        g_string_append_printf(out, "%u. %s\n   %s\n", i + 1,
+                               title ? title : "(untitled)",
+                               url ? url : "");
+        if (content && *content)
+            g_string_append_printf(out, "   %s\n", content);
+        if (trail && url)
+            g_string_append_printf(trail, "\n   %s", url);
+        if (out->len > TOOL_RESULT_CAP)
+            break;
+    }
+    if (out->len > TOOL_RESULT_CAP) {
+        g_string_truncate(out, TOOL_RESULT_CAP);
+        g_string_append(out, "\n… (truncated)");
+    }
+    g_object_unref(jp);
+    return g_string_free(out, FALSE);
+}
+
+/* {"title","content","links"} -> text for the model */
+static char *format_fetch(const char *body)
+{
+    JsonParser *jp = json_parser_new();
+    GString *out = g_string_new(NULL);
+    JsonNode *rn;
+    JsonObject *o = NULL;
+
+    if (json_parser_load_from_data(jp, body ? body : "", -1, NULL)) {
+        rn = json_parser_get_root(jp);
+        if (rn && JSON_NODE_HOLDS_OBJECT(rn))
+            o = json_node_get_object(rn);
+    }
+    if (!o) {
+        g_object_unref(jp);
+        g_string_free(out, TRUE);
+        return g_strdup("The page could not be read.");
+    }
+    if (j_str(o, "title"))
+        g_string_append_printf(out, "%s\n\n", j_str(o, "title"));
+    if (j_str(o, "content"))
+        g_string_append(out, j_str(o, "content"));
+    if (out->len > TOOL_RESULT_CAP) {
+        g_string_truncate(out, TOOL_RESULT_CAP);
+        g_string_append(out, "\n… (truncated)");
+    }
+    if (!out->len)
+        g_string_append(out, "The page was empty.");
+    g_object_unref(jp);
+    return g_string_free(out, FALSE);
+}
+
+/* A turn that ends while the model's tool call is unanswered would be
+ * replayed as an unanswered call, which Ollama rejects, so the request
+ * is taken back out of the history. */
+static void history_drop_dangling_tool_call(App *app)
+{
+    guint n = app->history->len;
+    Msg *last = n ? g_ptr_array_index(app->history, n - 1) : NULL;
+
+    if (last && last->tool_calls)
+        g_ptr_array_remove_index(app->history, n - 1);
+}
+
+static void search_job_free(SearchJob *j)
+{
+    if (!j)
+        return;
+    if (j->results)
+        g_ptr_array_unref(j->results);
+    if (j->trail)
+        g_string_free(j->trail, TRUE);
+    g_free(j->key);
+    g_free(j->calls);
+    g_free(j->err);
+    g_free(j);
+}
+
+static gboolean search_done_idle(gpointer data)
+{
+    SearchJob *j = data;
+    App *app = j->app;
+    guint i;
+
+    if (j->thread) {
+        g_thread_join(j->thread);
+        j->thread = NULL;
+    }
+    if (app->search_job == j)
+        app->search_job = NULL;
+    if (app->closing) {
+        search_job_free(j);
+        return G_SOURCE_REMOVE;
+    }
+    asst_wait_end(app);
+
+    if (g_atomic_int_get(&j->cancel)) {
+        app->busy = FALSE;
+        history_drop_dangling_tool_call(app);
+        chat_note(app, "stopped", FALSE);
+        set_status(app, "stopped");
+        turn_finish_ui(app);
+        search_job_free(j);
+        return G_SOURCE_REMOVE;
+    }
+    if (j->err) {
+        char *note = g_strdup_printf("✕ web search failed: %s — answering "
+                                     "without it", j->err);
+
+        chat_note(app, note, TRUE);
+        g_free(note);
+    }
+    if (j->trail && j->trail->len)
+        chat_note(app, j->trail->str, FALSE);
+
+    /* Nothing ran: resending would leave the model's own tool call
+     * unanswered, which Ollama rejects. End the turn instead. */
+    if (!j->results || j->results->len == 0) {
+        app->busy = FALSE;
+        history_drop_dangling_tool_call(app);
+        if (!j->err)
+            chat_note(app, "✕ the model asked for a tool this client does "
+                           "not run — nothing was searched", TRUE);
+        set_status(app, "web search produced nothing");
+        turn_finish_ui(app);
+        search_job_free(j);
+        return G_SOURCE_REMOVE;
+    }
+
+    /* the results become tool turns; the model is asked again */
+    for (i = 0; j->results && i < j->results->len; i++)
+        g_ptr_array_add(app->history,
+                        msg_ref(g_ptr_array_index(j->results, i)));
+
+    if (!app->cur_box)
+        asst_begin(app);
+    asst_wait_begin(app);
+    set_status(app, "searched the web — asking the model again (%u of %u)…",
+               app->tool_rounds, MAX_TOOL_ROUNDS);
+    start_request(app, 0);
+    search_job_free(j);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer search_thread(gpointer data)
+{
+    SearchJob *j = data;
+    JsonNode *calls = parse_json_node(j->calls);
+    JsonArray *arr = (calls && JSON_NODE_HOLDS_ARRAY(calls))
+                     ? json_node_get_array(calls) : NULL;
+    guint i;
+
+    for (i = 0; arr && i < json_array_get_length(arr); i++) {
+        JsonObject *call = json_array_get_object_element(arr, i);
+        JsonObject *fn = j_obj(call, "function");
+        const char *name = fn ? j_str(fn, "name") : NULL;
+        char *query, *body, *result = NULL, *err = NULL, *req;
+        long code = 0;
+        gboolean fetch;
+
+        if (g_atomic_int_get(&j->cancel))
+            break;
+        if (!name)
+            continue;
+        fetch = !g_strcmp0(name, "web_fetch");
+        query = tool_arg(fn, fetch ? "url" : "query");
+        if (!query || !*query) {
+            g_free(query);
+            g_ptr_array_add(j->results, msg_new_tool_result(name,
+                "The call had no usable argument. Say so and carry on."));
+            continue;
+        }
+        {   /* the request body, built with json-glib so quoting is safe */
+            JsonObject *o = json_object_new();
+            JsonNode *n = json_node_new(JSON_NODE_OBJECT);
+
+            if (fetch) {
+                json_object_set_string_member(o, "url", query);
+            } else {
+                json_object_set_string_member(o, "query", query);
+                json_object_set_int_member(o, "max_results",
+                                           OLLAMA_SEARCH_MAX);
+            }
+            json_node_take_object(n, o);
+            req = j_ser(n);
+            json_node_unref(n);
+        }
+        g_string_append_printf(j->trail, "%s🔎 %s: %s",
+                               j->trail->len ? "\n" : "",
+                               fetch ? "fetched" : "searched", query);
+        body = http_post_json(fetch ? OLLAMA_FETCH_URL : OLLAMA_SEARCH_URL,
+                              req, j->key, &j->cancel, &code, &err);
+        g_free(req);
+
+        if (!body) {
+            if (!j->err && !g_atomic_int_get(&j->cancel))
+                j->err = g_strdup(err ? err : "network error");
+            result = g_strdup_printf("The search could not be run (%s). "
+                                     "Answer from what you know and say "
+                                     "that you could not search.",
+                                     err ? err : "network error");
+        } else if (code == 401 || code == 403) {
+            if (!j->err)
+                j->err = g_strdup_printf("ollama.com rejected the API key "
+                                         "(HTTP %ld)", code);
+            result = g_strdup("The search service rejected the API key.");
+        } else if (code >= 400) {
+            char *msg = body_error(body, strlen(body));
+
+            if (!j->err)
+                j->err = g_strdup_printf("HTTP %ld%s%s", code,
+                                         msg ? ": " : "", msg ? msg : "");
+            result = g_strdup_printf("The search failed with HTTP %ld.", code);
+            g_free(msg);
+        } else {
+            result = fetch ? format_fetch(body)
+                           : format_search(body, j->trail);
+        }
+        g_ptr_array_add(j->results, msg_new_tool_result(name, result));
+        g_free(result);
+        g_free(err);
+        g_free(body);
+        g_free(query);
+    }
+    if (calls)
+        json_node_unref(calls);
+    g_idle_add(search_done_idle, j);
+    return NULL;
+}
+
+/* called from worker_done_idle: run what the model asked for */
+static void search_start(App *app, const char *calls, const char *key)
+{
+    SearchJob *j = g_new0(SearchJob, 1);
+
+    j->app = app;
+    j->key = g_strdup(key);
+    j->calls = g_strdup(calls);
+    j->results = g_ptr_array_new_with_free_func(msg_unref);
+    j->trail = g_string_new(NULL);
+    app->search_job = j;
+    app->busy = TRUE;                      /* the turn is still running */
+    set_status(app, "searching the web…");
+    j->thread = g_thread_new("web-search", search_thread, j);
+}
+
+/* ---- "Check": what is available for this provider and model ------- */
+
+static void probe_job_free(ProbeJob *j)
+{
+    if (!j)
+        return;
+    g_free(j->model);
+    g_free(j->host);
+    g_free(j->key);
+    g_free(j->verdict);
+    g_free(j);
+}
+
+static gboolean probe_done_idle(gpointer data)
+{
+    ProbeJob *j = data;
+    App *app = j->app;
+
+    if (j->thread) {
+        g_thread_join(j->thread);
+        j->thread = NULL;
+    }
+    if (app->probe_job == j)
+        app->probe_job = NULL;
+    if (!app->closing) {
+        gtk_widget_set_sensitive(app->web_check_btn, TRUE);
+        gtk_label_set_text(GTK_LABEL(app->web_label), j->verdict);
+        gtk_widget_set_visible(app->web_label, TRUE);
+        if (j->ok)
+            gtk_widget_remove_css_class(app->web_label, "note-error");
+        else
+            gtk_widget_add_css_class(app->web_label, "note-error");
+        set_status(app, "web search check: %s",
+                   j->ok ? "available" : "not available");
+    }
+    probe_job_free(j);
+    return G_SOURCE_REMOVE;
+}
+
+/* Only Ollama can be probed for real: its search is a separate service
+ * with its own key, and whether the model can call tools at all is in
+ * /api/show. The hosted providers are answered from their own rules —
+ * sending a dummy turn there would cost tokens. */
+static gpointer probe_thread(gpointer data)
+{
+    ProbeJob *j = data;
+    GString *v = g_string_new(NULL);
+    char *err = NULL, *body;
+    long code = 0;
+
+    if (j->id != PROV_OLLAMA) {
+        g_string_append(v, "nothing to probe for this provider");
+        j->ok = TRUE;
+        goto out;
+    }
+
+    /* 1. does the model accept tool calls? */
+    {
+        JsonObject *o = json_object_new();
+        JsonNode *n = json_node_new(JSON_NODE_OBJECT);
+        char *req, *url, *base;
+
+        json_object_set_string_member(o, "model",
+                                      j->model ? j->model : "");
+        json_node_take_object(n, o);
+        req = j_ser(n);
+        json_node_unref(n);
+        base = strip_host(j->host, prov_get(PROV_OLLAMA)->default_host);
+        url = g_strdup_printf("%s/api/show", base);
+        body = http_post_json(url, req, NULL, &j->cancel, &code, &err);
+        if (!body) {
+            g_string_append_printf(v, "Ollama unreachable: %s",
+                                   err ? err : "network error");
+            g_free(err);
+            err = NULL;
+        } else if (code >= 400) {
+            g_string_append_printf(v, "Ollama does not know this model "
+                                      "(HTTP %ld)", code);
+        } else {
+            /* read "tools" out of the capabilities list only: the word
+             * also turns up in chat templates */
+            const char *caps = strstr(body, "\"capabilities\"");
+
+            if (caps && strstr(caps, "\"tools\"")) {
+                g_string_append(v, "model: takes tool calls");
+                j->ok = TRUE;
+            } else if (caps) {
+                g_string_append(v, "model: does NOT list tool support — it "
+                                   "would answer without searching");
+            } else {
+                g_string_append(v, "model: this Ollama build reports no "
+                                   "capabilities, so tool support is "
+                                   "unknown");
+                j->ok = TRUE;
+            }
+        }
+        g_free(body);
+        g_free(url);
+        g_free(base);
+        g_free(req);
+    }
+
+    if (g_atomic_int_get(&j->cancel))
+        goto out;
+
+    /* 2. does the search service answer with this key? */
+    if (!j->key || !*j->key) {
+        g_string_append(v, "\nsearch: no ollama.com API key given");
+        j->ok = FALSE;
+        goto out;
+    }
+    body = http_post_json(OLLAMA_SEARCH_URL,
+                          "{\"query\":\"ollama\",\"max_results\":1}",
+                          j->key, &j->cancel, &code, &err);
+    if (!body) {
+        g_string_append_printf(v, "\nsearch: unreachable (%s)",
+                               err ? err : "network error");
+        j->ok = FALSE;
+    } else if (code == 401 || code == 403) {
+        g_string_append_printf(v, "\nsearch: key rejected (HTTP %ld)", code);
+        j->ok = FALSE;
+    } else if (code >= 400) {
+        g_string_append_printf(v, "\nsearch: HTTP %ld", code);
+        j->ok = FALSE;
+    } else {
+        g_string_append(v, "\nsearch: ollama.com answers");
+    }
+    g_free(body);
+out:
+    g_free(err);
+    j->verdict = g_string_free(v, FALSE);
+    g_idle_add(probe_done_idle, j);
+    return NULL;
 }
 
 /* ================================================================== */
@@ -3241,6 +4706,11 @@ static void worker_unref(Worker *wd)
         return;
     prov_parser_free(wd->parser);
     prov_request_free(wd->req);
+    if (wd->hist)
+        g_ptr_array_unref(wd->hist);
+    g_free(wd->host);
+    g_free(wd->model);
+    g_free(wd->key);
     g_string_free(wd->pending, TRUE);
     g_string_free(wd->full, TRUE);
     g_string_free(wd->line_txt, TRUE);
@@ -3250,16 +4720,15 @@ static void worker_unref(Worker *wd)
     g_mutex_clear(&wd->q_lock);
     g_free(wd->error);
     g_free(wd->qkey);
+    g_free(wd->tool_calls);
     g_free(wd);
 }
 
-static Worker *worker_new(App *app, ProvRequest *req, ProvId prov,
-                          gboolean stream)
+static Worker *worker_new(App *app, ProvId prov, gboolean stream)
 {
     Worker *wd = g_new0(Worker, 1);
 
     wd->app = app;
-    wd->req = req;
     wd->prov = prov;
     wd->stream = stream;
     wd->refs = 1;                          /* dropped by worker_done_idle */
@@ -3295,6 +4764,14 @@ static void worker_drain(Worker *wd)
     if ((think || text) && !app->closing) {
         if (!app->cur_box)
             asst_begin(app);
+        if (!wd->t_first) {
+            wd->t_first = g_get_monotonic_time();
+            asst_wait_end(app);
+            if (wd->stream)
+                set_status(app, "streaming… first token after %.2f s",
+                           (double)(wd->t_first - wd->t_start) / 1e6);
+        }
+        app->cur_has_content = TRUE;
         if (think) {
             if (!app->cur_think_buf)
                 asst_think(app);
@@ -3339,7 +4816,18 @@ static void push_delta(Worker *wd, const GString *think, const GString *text)
     }
 }
 
-static void start_request(App *app, guint retries);
+/* the controls back to their resting state at the end of a turn */
+static void turn_finish_ui(App *app)
+{
+    gtk_spinner_stop(GTK_SPINNER(app->spinner));
+    gtk_widget_set_sensitive(app->send_btn, TRUE);
+    gtk_widget_set_sensitive(app->stop_btn, FALSE);
+    app->continuing = FALSE;
+    asst_drop_if_empty(app);
+    app->cur_box = NULL;
+    app->cur_anchor = NULL;
+    app->cur_think_buf = app->cur_text_buf = NULL;
+}
 
 /* The finished reply goes into the history. A continuation is merged
  * into the assistant turn it extends and the nudge that asked for it
@@ -3356,10 +4844,12 @@ static void history_absorb_reply(App *app)
         n--;
         last = n ? g_ptr_array_index(app->history, n - 1) : NULL;
         if (last && !g_strcmp0(last->role, "assistant")) {
-            char *joined = g_strconcat(last->text, app->reply_acc->str, NULL);
+            Msg *joined = msg_new("assistant", NULL);
 
-            g_free(last->text);
-            last->text = joined;
+            g_free(joined->text);
+            joined->text = g_strconcat(last->text, app->reply_acc->str, NULL);
+            g_ptr_array_index(app->history, n - 1) = joined;
+            msg_unref(last);
             return;
         }
     }
@@ -3371,6 +4861,7 @@ static gboolean worker_done_idle(gpointer data)
     Worker *wd = data;
     App *app = wd->app;
     gboolean was_cont, truncated, cont_on;
+    gint64 now = g_get_monotonic_time();
 
     if (wd->thread) {                      /* it is returning right now */
         g_thread_join(wd->thread);
@@ -3415,12 +4906,39 @@ static gboolean worker_done_idle(gpointer data)
             }
         }
         if (note) {
+            asst_drop_if_empty(app);       /* the note goes above the reply */
             chat_note(app, note, FALSE);
             g_free(note);
+            if (!app->cur_box)
+                asst_begin(app);
+            asst_wait_begin(app);
             start_request(app, wd->retries + 1);
             worker_unref(wd);
             return G_SOURCE_REMOVE;
         }
+    }
+    asst_wait_end(app);
+
+    /* Ollama asked for a search: keep the turn open, run the tools and
+     * resend. The partial text (often a "let me look that up") stays in
+     * the bubble and in the history beside the calls, so the model sees
+     * its own request when it is asked again. */
+    if (wd->tool_calls && !wd->error && !wd->cancelled &&
+        app->tool_rounds < MAX_TOOL_ROUNDS) {
+        app->tool_rounds++;
+        g_ptr_array_add(app->history,
+                        msg_new_tool_request(app->reply_acc->str,
+                                             wd->tool_calls));
+        g_string_truncate(app->reply_acc, 0);
+        asst_wait_begin(app);
+        search_start(app, wd->tool_calls, wd->key);
+        worker_unref(wd);
+        return G_SOURCE_REMOVE;
+    }
+    if (wd->tool_calls && !wd->error && !wd->cancelled &&
+        !app->reply_acc->len) {
+        chat_note(app, "✕ the model kept asking to search after "
+                       "4 rounds — stopping here", TRUE);
     }
 
     if (app->reply_acc->len) {
@@ -3460,6 +4978,7 @@ static gboolean worker_done_idle(gpointer data)
         app->cont_count < MAX_CONTINUES) {
         app->cont_count++;
         asst_continue_marker(app);
+        asst_wait_begin(app);
         g_ptr_array_add(app->history, msg_new("user", CONTINUE_PROMPT));
         app->continuing = TRUE;
         start_request(app, 0);
@@ -3469,13 +4988,7 @@ static gboolean worker_done_idle(gpointer data)
         return G_SOURCE_REMOVE;
     }
 
-    gtk_spinner_stop(GTK_SPINNER(app->spinner));
-    gtk_widget_set_sensitive(app->send_btn, TRUE);
-    gtk_widget_set_sensitive(app->stop_btn, FALSE);
-    app->continuing = FALSE;
-    app->cur_box = NULL;
-    app->cur_anchor = NULL;
-    app->cur_think_buf = app->cur_text_buf = NULL;
+    turn_finish_ui(app);
 
     if (wd->error) {
         char *note = g_strdup_printf(
@@ -3502,12 +5015,28 @@ static gboolean worker_done_idle(gpointer data)
             chat_note(app, note, TRUE);
             g_free(note);
         }
-        set_status(app,
-            "done%s · in %lld / out %lld tok · totals %lld/%lld · replies %lld",
-            app->cont_count ? " (continued)" : "",
-            (long long)wd->in_tok, (long long)wd->out_tok,
-            (long long)app->total_in, (long long)app->total_out,
-            (long long)app->requests);
+        /* timing: whole turn, wait for the first delta, generation rate */
+        {
+            double total = (double)(now - app->t_turn) / 1e6;
+            double gen = wd->t_first ? (double)(now - wd->t_first) / 1e6 : 0.0;
+            GString *t = g_string_new(NULL);
+
+            g_string_append_printf(t, "%.1f s", total);
+            if (wd->stream && wd->t_first)
+                g_string_append_printf(t, " · first token %.2f s",
+                    (double)(wd->t_first - wd->t_start) / 1e6);
+            if (wd->stream && wd->out_tok > 0 && gen > 0.05)
+                g_string_append_printf(t, " · %.1f tok/s",
+                                       (double)wd->out_tok / gen);
+            set_status(app,
+                "done%s · %s · in %lld / out %lld tok · totals %lld/%lld · "
+                "replies %lld",
+                app->cont_count ? " (continued)" : "", t->str,
+                (long long)wd->in_tok, (long long)wd->out_tok,
+                (long long)app->total_in, (long long)app->total_out,
+                (long long)app->requests);
+            g_string_free(t, TRUE);
+        }
     } else {
         set_status(app, "empty reply");
     }
@@ -3585,15 +5114,31 @@ static gpointer worker_thread(gpointer data)
     Worker *wd = data;
     struct curl_slist *hl = NULL;
     CURL *c;
-    CURLcode rc;
+    CURLM *m;
+    CURLMcode mc = CURLM_OK;
+    CURLMsg *msg;
+    CURLcode rc = CURLE_RECV_ERROR;        /* until the transfer reports */
+    int running = 0, left = 0;
     long code = 0;
     char **h;
 
-    c = curl_easy_init();
-    if (!c) {
+    /* Serialising the history (base64 images included) happens here, not
+     * on the main loop, so the UI never waits for it. */
+    wd->req = prov_build_request(wd->prov, wd->host, wd->model, wd->key,
+                                 wd->stream, &wd->gp, wd->hist);
+    g_ptr_array_unref(wd->hist);
+    wd->hist = NULL;
+
+    c = wd->curl;
+    m = wd->multi;
+    if (!c || !m) {
         wd->error = g_strdup("libcurl initialisation failed");
         goto finish;
     }
+    /* Both handles outlive the request: live connections, the DNS cache
+     * and TLS sessions are kept, so the next turn skips the TCP and TLS
+     * handshakes. Reset only clears the per-request options. */
+    curl_easy_reset(c);
     for (h = wd->req->headers; h && *h; h++)
         hl = curl_slist_append(hl, *h);
     curl_easy_setopt(c, CURLOPT_URL, wd->req->url);
@@ -3611,12 +5156,31 @@ static gpointer worker_thread(gpointer data)
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "ollama-gui/1.1");
-    rc = curl_easy_perform(c);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "ollama-gui/1.2");
+
+    /* Driven through the multi interface so that Stop is noticed within
+     * STOP_POLL_MS even while the server sends nothing (model loading,
+     * long prompt evaluation). curl_easy_perform() only runs the progress
+     * callback about once a second in that state. */
+    curl_multi_add_handle(m, c);
+    do {
+        mc = curl_multi_perform(m, &running);
+        if (mc == CURLM_OK && running)
+            mc = curl_multi_poll(m, NULL, 0, STOP_POLL_MS, NULL);
+        if (g_atomic_int_get(&wd->cancel))
+            wd->cancelled = TRUE;
+    } while (mc == CURLM_OK && running && !wd->cancelled);
+    while ((msg = curl_multi_info_read(m, &left)) != NULL)
+        if (msg->msg == CURLMSG_DONE && msg->easy_handle == c)
+            rc = msg->data.result;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     wd->http_code = code;
+    curl_multi_remove_handle(m, c);        /* mid-transfer: drops that connection */
+    curl_easy_reset(c);                    /* forget hl, the body and wd */
     curl_slist_free_all(hl);
-    curl_easy_cleanup(c);
+    if (mc != CURLM_OK && !wd->error && !wd->cancelled)
+        wd->error = g_strdup_printf("network error: %s",
+                                    curl_multi_strerror(mc));
 
     /* a final stream line without a trailing newline */
     if (wd->stream && rc == CURLE_OK && code < 400 && !wd->error &&
@@ -3640,7 +5204,7 @@ static gpointer worker_thread(gpointer data)
 
             if (prov_parse_body(wd->prov, wd->full->str, wd->full->len,
                                 txt, thk, &wd->in_tok, &wd->out_tok,
-                                &wd->truncated, &err))
+                                &wd->truncated, &wd->tool_calls, &err))
                 push_delta(wd, thk, txt);
             else
                 wd->error = err;
@@ -3649,6 +5213,7 @@ static gpointer worker_thread(gpointer data)
         } else {
             prov_parser_usage(wd->parser, &wd->in_tok, &wd->out_tok);
             wd->truncated = prov_parser_truncated(wd->parser);
+            wd->tool_calls = prov_parser_take_tool_calls(wd->parser);
         }
     }
 finish:
@@ -3811,7 +5376,7 @@ static void on_preview(GtkButton *b, gpointer data)
 {
     App *app = data;
     char *input = buffer_text(app->input_buf);
-    GPtrArray *hist = g_ptr_array_new_with_free_func(msg_free);
+    GPtrArray *hist = g_ptr_array_new_with_free_func(msg_unref);
     ProvRequest *r;
     GString *s = g_string_new(NULL);
     char **h;
@@ -3822,10 +5387,10 @@ static void on_preview(GtkButton *b, gpointer data)
     for (i = 0; i < app->history->len; i++)
         g_ptr_array_add(hist, preview_copy(g_ptr_array_index(app->history, i)));
     if ((input && *input) || app->att->len) {
-        Msg *next = compose_user_msg(app->att, input);
+        Msg *next = compose_user_msg(app->att, input, FALSE);
 
         g_ptr_array_add(hist, preview_copy(next));
-        msg_free(next);
+        msg_unref(next);
     }
     {
         const char *model = current_model(app);
@@ -3869,25 +5434,42 @@ static void on_preview(GtkButton *b, gpointer data)
     prov_request_free(r);
 }
 
-/* build the request from the current history and settings, and run it;
- * bubble state (cur_box & co.) is set up by the caller */
+/* refs on the current entries: cheap, and safe to read from the worker
+ * thread because entries are never edited in place */
+static GPtrArray *history_snapshot(GPtrArray *hist)
+{
+    GPtrArray *s = g_ptr_array_new_full(hist->len, msg_unref);
+    guint i;
+
+    for (i = 0; i < hist->len; i++)
+        g_ptr_array_add(s, msg_ref(g_ptr_array_index(hist, i)));
+    return s;
+}
+
+/* Hand the current history and settings to a worker thread, which
+ * builds the request and runs it. Nothing slow happens here; bubble
+ * state (cur_box & co.) is set up by the caller. */
 static void start_request(App *app, guint retries)
 {
     const char *model = current_model(app);
     gboolean stream = gtk_check_button_get_active(GTK_CHECK_BUTTON(app->stream_cb));
-    GenParams gp;
-    ProvRequest *req;
-    Worker *wd;
+    Worker *wd = worker_new(app, app->prov_id, stream);
 
-    gen_params(app, model, &gp);
-    req = prov_build_request(app->prov_id,
-            gtk_editable_get_text(GTK_EDITABLE(app->host_e)),
-            model, app->keys[app->prov_id], stream, &gp, app->history);
-
-    wd = worker_new(app, req, app->prov_id, stream);
+    gen_params(app, model, &wd->gp);
+    wd->host = g_strdup(gtk_editable_get_text(GTK_EDITABLE(app->host_e)));
+    wd->model = g_strdup(model);
+    wd->key = g_strdup(app->keys[app->prov_id]);
+    wd->hist = history_snapshot(app->history);
+    if (!app->curl)
+        app->curl = curl_easy_init();
+    if (!app->multi)
+        app->multi = curl_multi_init();
+    wd->curl = app->curl;                  /* the previous thread was joined */
+    wd->multi = app->multi;
     wd->qkey = quirk_key(app->prov_id, model);
-    wd->quirks = gp.quirks;
+    wd->quirks = wd->gp.quirks;
     wd->retries = retries;
+    wd->t_start = g_get_monotonic_time();
     app->worker = wd;
     app->busy = TRUE;
     g_string_truncate(app->reply_acc, 0);
@@ -3929,18 +5511,22 @@ static void on_send(GtkButton *btn, gpointer data)
 
     /* transcript + canonical history */
     chat_add_user(app, input, app->att);
-    g_ptr_array_add(app->history, compose_user_msg(app->att, input));
+    g_ptr_array_add(app->history, compose_user_msg(app->att, input, TRUE));
     g_ptr_array_set_size(app->att, 0);     /* attachments go with this turn */
     att_refresh(app);
     gtk_text_buffer_set_text(app->input_buf, "", -1);
     g_free(input);
 
-    app->cur_box = NULL;
-    app->cur_anchor = NULL;
-    app->cur_think_buf = app->cur_text_buf = NULL;
+    /* Both bubbles are up before the main loop runs again. Nothing below
+     * blocks: the request is assembled on the worker thread and the
+     * config write (an fsync) is left to the debounce timer. */
     app->cont_count = 0;
+    app->tool_rounds = 0;
     app->continuing = FALSE;
-    config_save(app);
+    app->t_turn = g_get_monotonic_time();
+    asst_begin(app);
+    asst_wait_begin(app);
+    config_save_later(app);
     start_request(app, 0);
 }
 
@@ -3951,6 +5537,10 @@ static void on_stop(GtkButton *b, gpointer data)
     (void)b;
     if (app->worker) {
         g_atomic_int_set(&app->worker->cancel, 1);
+        set_status(app, "stopping…");
+    }
+    if (app->search_job) {                 /* a search between two turns */
+        g_atomic_int_set(&app->search_job->cancel, 1);
         set_status(app, "stopping…");
     }
 }
@@ -3980,7 +5570,9 @@ static void on_new_chat(GtkButton *b, gpointer data)
     gtk_widget_set_sensitive(app->code_btn, FALSE);
     g_string_truncate(app->reply_acc, 0);
     app->cont_count = 0;
+    app->tool_rounds = 0;
     app->continuing = FALSE;
+    chat_set_name(app, NULL);
     set_status(app, "new conversation");
 }
 
@@ -3999,8 +5591,39 @@ static void on_key_changed(GtkEditable *e, gpointer data)
         return;
     g_free(app->keys[app->prov_id]);
     app->keys[app->prov_id] = g_strdup(gtk_editable_get_text(e));
+    web_refresh(app);                      /* Ollama search needs this key */
     if (gtk_check_button_get_active(GTK_CHECK_BUTTON(app->remember_cb)))
         config_save_later(app);
+}
+
+static void on_web_toggled(GtkCheckButton *cb, gpointer data)
+{
+    App *app = data;
+
+    (void)cb;
+    web_refresh(app);
+    config_save_later(app);
+}
+
+/* "Check": probe what web search can actually do here */
+static void on_web_check(GtkButton *b, gpointer data)
+{
+    App *app = data;
+    ProbeJob *j;
+
+    (void)b;
+    if (app->probe_job)
+        return;
+    j = g_new0(ProbeJob, 1);
+    j->app = app;
+    j->id = app->prov_id;
+    j->model = g_strdup(current_model(app));
+    j->host = g_strdup(gtk_editable_get_text(GTK_EDITABLE(app->host_e)));
+    j->key = g_strdup(gtk_editable_get_text(GTK_EDITABLE(app->key_e)));
+    app->probe_job = j;
+    gtk_widget_set_sensitive(app->web_check_btn, FALSE);
+    set_status(app, "checking web search…");
+    j->thread = g_thread_new("web-probe", probe_thread, j);
 }
 
 static void on_host_changed(GtkEditable *e, gpointer data)
@@ -4023,8 +5646,11 @@ static void on_remember_toggled(GtkCheckButton *cb, gpointer data)
 
 static void on_model_changed(GtkEditable *e, gpointer data)
 {
+    App *app = data;
+
     (void)e;
-    quirks_refresh((App *)data);
+    quirks_refresh(app);
+    web_refresh(app);                 /* OpenAI: only search models can */
 }
 
 static void on_quirk_reset(GtkButton *b, gpointer data)
@@ -4037,6 +5663,7 @@ static void on_quirk_reset(GtkButton *b, gpointer data)
     g_hash_table_remove(app->caps, k);
     g_free(k);
     quirks_refresh(app);
+    web_refresh(app);
     config_save(app);
     set_status(app, "learned parameter limits cleared for this model");
 }
@@ -4094,8 +5721,10 @@ static void build_settings_pane(App *app, GtkWidget *left)
     provs = gtk_string_list_new(NULL);
     for (i = 0; i < PROV_COUNT; i++)
         gtk_string_list_append(provs, prov_get((ProvId)i)->label);
+    /* gtk_drop_down_new() consumes the model reference (transfer full);
+     * unreffing it here as well freed the list under the drop-down and
+     * crashed when the window was closed */
     app->prov_dd = gtk_drop_down_new(G_LIST_MODEL(provs), NULL);
-    g_object_unref(provs);
 
     app->key_e = gtk_password_entry_new();
     gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(app->key_e), TRUE);
@@ -4240,10 +5869,24 @@ static void build_settings_pane(App *app, GtkWidget *left)
             "(xhigh/max sent as high). Not used for Gemini or Ollama.");
         gtk_grid_attach(GTK_GRID(grid), app->effort_dd, 1, 5, 1, 1);
 
+        w = gtk_label_new("Keep loaded");
+        gtk_widget_set_halign(w, GTK_ALIGN_START);
+        gtk_grid_attach(GTK_GRID(grid), w, 0, 6, 1, 1);
+        app->keep_e = gtk_entry_new();
+        gtk_editable_set_text(GTK_EDITABLE(app->keep_e), "30m");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(app->keep_e),
+                                       "server default (5m)");
+        gtk_widget_set_tooltip_text(app->keep_e,
+            "Ollama only (keep_alive): how long the model stays in memory "
+            "after a reply — 30m, 2h, -1 = until Ollama stops, 0 = unload "
+            "at once. Empty: server default (5 minutes). A model that is "
+            "still loaded answers without the reload pause.");
+        gtk_grid_attach(GTK_GRID(grid), app->keep_e, 1, 6, 1, 1);
+
         app->adapt_cb = gtk_check_button_new_with_label(
             "Auto-adapt: drop parameters the API rejects, then retry");
         gtk_check_button_set_active(GTK_CHECK_BUTTON(app->adapt_cb), TRUE);
-        gtk_grid_attach(GTK_GRID(grid), app->adapt_cb, 0, 6, 2, 1);
+        gtk_grid_attach(GTK_GRID(grid), app->adapt_cb, 0, 7, 2, 1);
 
         app->cont_cb = gtk_check_button_new_with_label(
             "Auto-continue a reply cut off by the token limit");
@@ -4252,7 +5895,39 @@ static void build_settings_pane(App *app, GtkWidget *left)
             "\"continue\" and append the result to the same reply "
             "(up to 8 times per turn).");
         gtk_check_button_set_active(GTK_CHECK_BUTTON(app->cont_cb), TRUE);
-        gtk_grid_attach(GTK_GRID(grid), app->cont_cb, 0, 7, 2, 1);
+        gtk_grid_attach(GTK_GRID(grid), app->cont_cb, 0, 8, 2, 1);
+
+        /* ---- web search ---- */
+        hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        app->web_cb = gtk_check_button_new_with_label(
+            "Web search: let the model look things up");
+        gtk_widget_set_tooltip_text(app->web_cb,
+            "Each provider's own mechanism. Gemini gets the google_search "
+            "tool, Anthropic its web_search server tool and OpenAI "
+            "web_search_options — those three search inside the request "
+            "and cite what they used. Ollama runs no tools itself: this "
+            "client performs web_search / web_fetch against ollama.com "
+            "with the key from the provider pad and asks the model again "
+            "(up to 4 rounds), and raises num_ctx to 32768 for those "
+            "turns because results are long. Searching sends your query "
+            "to a search service, and the hosted providers bill it.");
+        gtk_widget_set_hexpand(app->web_cb, TRUE);
+        app->web_check_btn = gtk_button_new_with_label("Check");
+        gtk_widget_set_tooltip_text(app->web_check_btn,
+            "Ollama only: ask the server whether this model takes tool "
+            "calls, and ollama.com whether the key works.");
+        gtk_widget_set_valign(app->web_check_btn, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(hbox), app->web_cb);
+        gtk_box_append(GTK_BOX(hbox), app->web_check_btn);
+        gtk_grid_attach(GTK_GRID(grid), hbox, 0, 9, 2, 1);
+
+        app->web_label = gtk_label_new(NULL);
+        gtk_label_set_wrap(GTK_LABEL(app->web_label), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(app->web_label), 0.0f);
+        gtk_widget_add_css_class(app->web_label, "note");
+        gtk_widget_add_css_class(app->web_label, "dim-label");
+        gtk_widget_set_visible(app->web_label, FALSE);
+        gtk_grid_attach(GTK_GRID(grid), app->web_label, 0, 10, 2, 1);
 
         hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         app->quirk_label = gtk_label_new(NULL);
@@ -4269,7 +5944,7 @@ static void build_settings_pane(App *app, GtkWidget *left)
         gtk_box_append(GTK_BOX(hbox), app->quirk_reset);
         gtk_widget_set_visible(app->quirk_label, FALSE);
         gtk_widget_set_visible(app->quirk_reset, FALSE);
-        gtk_grid_attach(GTK_GRID(grid), hbox, 0, 8, 2, 1);
+        gtk_grid_attach(GTK_GRID(grid), hbox, 0, 11, 2, 1);
     }
     hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     app->stream_cb = gtk_check_button_new_with_label("Stream");
@@ -4277,7 +5952,7 @@ static void build_settings_pane(App *app, GtkWidget *left)
     app->newchat_btn = gtk_button_new_with_label("New chat");
     gtk_box_append(GTK_BOX(hbox), app->stream_cb);
     gtk_box_append(GTK_BOX(hbox), app->newchat_btn);
-    gtk_grid_attach(GTK_GRID(grid), hbox, 0, 9, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), hbox, 0, 12, 2, 1);
     gtk_box_append(GTK_BOX(left), f);
 
     /* pad signal wiring */
@@ -4295,6 +5970,10 @@ static void build_settings_pane(App *app, GtkWidget *left)
                      G_CALLBACK(on_model_changed), app);
     g_signal_connect(app->quirk_reset, "clicked",
                      G_CALLBACK(on_quirk_reset), app);
+    g_signal_connect(app->web_cb, "toggled",
+                     G_CALLBACK(on_web_toggled), app);
+    g_signal_connect(app->web_check_btn, "clicked",
+                     G_CALLBACK(on_web_check), app);
     g_signal_connect(app->newchat_btn, "clicked",
                      G_CALLBACK(on_new_chat), app);
 }
@@ -4439,6 +6118,10 @@ static gboolean on_close_request(GtkWindow *w, gpointer data)
 
     (void)w;
     drag_scroll_stop(app);
+    if (app->wait_id) {
+        g_source_remove(app->wait_id);
+        app->wait_id = 0;
+    }
     if (app->save_id) {
         g_source_remove(app->save_id);
         app->save_id = 0;
@@ -4448,6 +6131,10 @@ static gboolean on_close_request(GtkWindow *w, gpointer data)
         g_atomic_int_set(&app->worker->cancel, 1);
     if (app->models_job)
         g_atomic_int_set(&app->models_job->cancel, 1);
+    if (app->search_job)
+        g_atomic_int_set(&app->search_job->cancel, 1);
+    if (app->probe_job)
+        g_atomic_int_set(&app->probe_job->cancel, 1);
     app->closing = TRUE;
     return FALSE;                          /* let the window close */
 }
@@ -4475,6 +6162,28 @@ static void on_shutdown(GApplication *gapp, gpointer data)
             app->models_job->thread = NULL;
         }
     }
+    if (app->search_job) {
+        g_atomic_int_set(&app->search_job->cancel, 1);
+        if (app->search_job->thread) {
+            g_thread_join(app->search_job->thread);
+            app->search_job->thread = NULL;
+        }
+    }
+    if (app->probe_job) {
+        g_atomic_int_set(&app->probe_job->cancel, 1);
+        if (app->probe_job->thread) {
+            g_thread_join(app->probe_job->thread);
+            app->probe_job->thread = NULL;
+        }
+    }
+    if (app->curl) {                       /* no thread is using them now */
+        curl_easy_cleanup(app->curl);
+        app->curl = NULL;
+    }
+    if (app->multi) {
+        curl_multi_cleanup(app->multi);
+        app->multi = NULL;
+    }
     for (i = 0; i < PROV_COUNT; i++) {
         g_free(app->keys[i]);
         g_free(app->hosts[i]);
@@ -4484,11 +6193,17 @@ static void on_shutdown(GApplication *gapp, gpointer data)
 
 static void activate(GtkApplication *gtkapp, gpointer user)
 {
-    App *app = g_new0(App, 1);
+    App *app;
     GtkWidget *win, *paned, *left_sw, *left, *right;
+    GtkWindow *have = gtk_application_get_active_window(gtkapp);
 
     (void)user;
-    app->history = g_ptr_array_new_with_free_func(msg_free);
+    if (have) {            /* launched again: raise the window we have */
+        gtk_window_present(have);
+        return;
+    }
+    app = g_new0(App, 1);
+    app->history = g_ptr_array_new_with_free_func(msg_unref);
     app->models = g_ptr_array_new_with_free_func(g_free);
     app->reply_acc = g_string_new(NULL);
     app->att = g_ptr_array_new_with_free_func(attachment_free);
@@ -4498,8 +6213,7 @@ static void activate(GtkApplication *gtkapp, gpointer user)
 
     win = gtk_application_window_new(gtkapp);
     app->win = GTK_WINDOW(win);
-    gtk_window_set_title(app->win,
-                         "ollama-gui — Ollama · OpenAI · Anthropic · Gemini");
+    gtk_window_set_title(app->win, APP_TITLE);
     gtk_window_set_default_size(app->win, 1150, 780);
 
     paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
@@ -4530,7 +6244,9 @@ static void activate(GtkApplication *gtkapp, gpointer user)
         "Pick a provider, paste its API key, load models, then send "
         "(Ctrl+Enter sends). Attach… adds images or text files to the "
         "next message. Replies cut off by the token limit are continued "
-        "automatically.", FALSE);
+        "automatically. Tick \"Web search\" under Parameters to let the "
+        "model look things up; the line under it says how that provider "
+        "does it and what is still missing.", FALSE);
 
     g_signal_connect(win, "close-request", G_CALLBACK(on_close_request), app);
     g_signal_connect(gtkapp, "shutdown", G_CALLBACK(on_shutdown), app);
