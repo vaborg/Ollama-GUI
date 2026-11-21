@@ -11,7 +11,7 @@
 * **Export & Inspection**: 
   * **Save Chat**: Export the conversation as a formatted Markdown (`.md`) transcript or as a complete canonical JSON history (`.json`, including base64 images).
   * **Request Preview**: Inspect the exact HTTP URL, headers (with masked API keys), and JSON payload that will be sent over the wire.
-  * **Web-search**: Added websearch for all models with their rules for Ollama, OpenAI, Google and Claude.
+* **Web-search**: Added websearch for all models with their rules for Ollama, OpenAI, Google and Claude.
 
 ---
 
