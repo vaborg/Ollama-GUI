@@ -25,109 +25,6 @@
  *   sudo apt install antiword catdoc                # faster .doc .ppt .xls
  *   sudo apt install tesseract-ocr tesseract-ocr-nor  # scanned PDF pages
  *
- * If it ever stops with "Trace/breakpoint trap", the GLib message
- * printed just above that line names the cause (GLib ends a program
- * that way on a fatal error). A backtrace: gdb -batch -ex run -ex bt
- * ./cloud-chat. GTK's settings schemas missing is caught at start-up
- * (see gtk_schemas_ok).
- *
- * Chat tabs: Ctrl+T opens one (or the + at the end of the tab bar), each
- * with its own provider, model and parameters; Ctrl+PageUp / PageDown (and
- * Ctrl+Tab) switch, Ctrl+W closes. API keys and hosts are shared by all
- * tabs. Web addresses in the transcript open in the default browser.
- *
- * A reply whose connection breaks ("Transferred a partial file": Ollama
- * crashing or restarting, a proxy, a cloud model's upstream) is resumed
- * where it stopped, or the turn sent again, at most twice; the note says
- * what happened to Ollama, with the line from its journal when readable.
- *
- * The canonical conversation format is Ollama's (role/content/images);
- * it is translated on the wire for each vendor. Streaming runs on a
- * worker thread; no GTK call is ever made off the main thread.
- * Attachments: images go out as base64 image parts (PNG/JPEG/GIF/WebP
- * as-is, other formats re-encoded to PNG); UTF-8 text files are inlined
- * into the user turn as <file name="...">...</file>. Documents are
- * inlined the same way as their text: PDF through poppler (one
- * "[page N]" marker per page; a page without a text layer is read by
- * tesseract when it is installed, else sent as an image, at most 8 of
- * them), DOCX, PPTX, XLSX, ODT/ODS/ODP and EPUB read in
- * process, and .doc, .rtf, .ppt, .xls and the rest through antiword /
- * catdoc / xls2csv when installed, else LibreOffice (headless, its own
- * profile), pandoc as a last resort. Files are read on a worker thread;
- * the status line counts pages, and Clear stops a long read. The typed
- * question goes after the files in the user turn.
- * Ollama's context ("Context", default auto) is sized to the conversation
- * because Ollama's own default is 4k tokens below 24 GiB of VRAM and a
- * longer prompt is cut from the front without notice: num_ctx grows in
- * steps of 8192 up to the model's trained length (/api/show), and a note
- * says when even that is not enough.
- * Math: LaTeX in a reply ($…$, $$…$$, \(…\), \[…\] and the amsmath
- * display environments, never inside code) is typeset with pdflatex and
- * shown as a picture in the theme's text colour, inline formulas sitting
- * on the text baseline. Formulas are batched (one pdflatex run per
- * paragraph or so, ~0.1–0.4 s), cached, and checked first: no file
- * access, no definitions, balanced braces. Copying a selection copies
- * the LaTeX back. The history keeps the source, so saving is unchanged.
- * Markdown: replies are shown formatted line by line as they stream —
- * headings, bold/italic/strike, inline code and fenced blocks (language
- * label, shaded), lists and task lists, quotes, rules, clickable links,
- * and tables as a grid (once the whole table has arrived). Markup is
- * hidden with an invisible tag, never deleted, so copying gives the
- * Markdown back; formulas and code are left alone by the parser.
- * Saving: "Save chat…" first asks for the chat's name and format
- * (Markdown, or the canonical JSON history); the name becomes the file
- * name, the title inside the file and the window title. "Save code…"
- * lists the fenced code blocks of the latest reply that has any, each
- * with an editable file name and a tick box; one block then goes through
- * a save dialog, several into a chosen folder. Both remember the folder
- * last used (config).
- * Transcript: both your turns and the replies are full-width bubbles
- * (yours tinted blue, with a "You" caption); a reply's thinking sits
- * behind a collapsed "+ Thinking" toggle.
- * Responsiveness: the reply bubble is created the moment Send is pressed
- * and shows a running "waiting for the model…" time until the first
- * delta; nothing slow runs on the main loop in the send path (the
- * request JSON is built on the worker thread, the config write is
- * debounced). The chat connection is kept alive between turns, Stop is
- * noticed within 50 ms, and the status line reports time to first token
- * and tokens per second. Ollama requests carry keep_alive ("Keep
- * loaded", default 30m) so the model is not unloaded between turns.
- * Parameters: each sampling parameter has an on/off switch; thinking and
- * effort can be left at the model default (omitted from the request).
- * Output length: "Max tokens" is off by default, so OpenAI, Gemini and
- * Ollama get their model maximum. Anthropic, where the field is
- * mandatory, gets 32000 (64000 with thinking on), clamped to 21333 for
- * non-streaming requests as the API demands. When an API answers that
- * the value is above the model's limit, that limit is learned (shown
- * under Parameters, saved in the config, resettable) and the turn is
- * resent with it. Auto-continue: a reply that still ends because of the
- * token limit is extended automatically — the partial reply is kept, a
- * "continue" nudge is sent, and the continuation is appended to the
- * same bubble and merged into the same history turn (up to 8 times).
- * Auto-adapt: when an API answers HTTP 400/422 naming a parameter, that
- * parameter is remembered as unsupported for that provider/model (saved
- * in the config, shown under Parameters, resettable) and the turn is
- * resent without it.
- * Web search: the "Web search" tick box gives the model live web access
- * through each vendor's own mechanism. Gemini gets the google_search
- * tool, Anthropic the web_search server tool, OpenAI web_search_options
- * (which /chat/completions only accepts on its search models, so the
- * box reports when the typed model cannot use it) — for those three the
- * vendor runs the search inside the one request. Ollama has no
- * server-side search: the model is given web_search / web_fetch tool
- * declarations, and this client executes the calls itself against
- * ollama.com (Bearer: the key in the provider pad, which for Ollama is
- * an ollama.com key used for nothing else), feeds the results back as
- * tool turns and resends, up to 4 rounds per turn. "Check" probes what
- * is actually available for the current provider and model; a tool the
- * API refuses is learned like any other parameter and dropped.
- * Layout: settings on the left on two tabs, "Provider & model" (provider,
- * key, host, model, system prompt, which takes the free height) and
- * "Parameters"; the tab last shown is remembered. The chat on the right,
- * with New chat beside Save chat.
- * Config: ~/.config/ollama-gui/config.ini (chmod 600). API keys are
- * stored there in plain text ONLY if "Remember keys" is checked. The
- * last model name is remembered per provider.
  */
 
 #include <gtk/gtk.h>
@@ -12053,13 +11950,8 @@ static App *app_new(Win *w, App *from)
     if (!first) {
         chat_note(app,
             "Pick a provider, paste its API key, load models, then send "
-            "(Ctrl+Enter sends). Attach… adds images, text files and documents "
-            "(PDF, Word, OpenDocument, …) to the next message. LaTeX in replies "
-            "is shown typeset; links open in your web browser. Replies cut off "
-            "by the token limit are continued automatically. Tick \"Web "
-            "search\" under Parameters to let the model look things up; the "
-            "line under it says how that provider does it and what is still "
-            "missing. " TAB_HELP, FALSE);
+            "(Ctrl+Enter sends). Attach… adds images, text files and documents. "
+            "GO! " TAB_HELP, FALSE);
         if (!gtk_schemas_ok())
             chat_note(app, SCHEMA_FIX, TRUE);
     } else {
