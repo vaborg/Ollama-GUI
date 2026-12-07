@@ -1,5 +1,9 @@
 ### Ollama-gui
 
+
+![Screenshot](ollama-gui.png)
+
+
 A single-file chat client based on **GTK 4** for the local **Ollama** and the cloud APIs
 
 **OpenAI**, **Anthropic (Claude)** and **Google Gemini**. The entire codebase consists of a single file,
